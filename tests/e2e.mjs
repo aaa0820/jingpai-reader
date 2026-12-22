@@ -105,7 +105,7 @@ await page.screenshot({ path: shot('04-menu') });
 /* 设置三页签 */
 await page.click('#rSet');
 await sleep(500);
-ok(await page.$('.set-card') !== null, '设置浮卡打开（主题页签）');
+ok(await page.$('.set-panel') !== null, '设置浮卡打开（主题页签）');
 await page.screenshot({ path: shot('05-settings-theme') });
 // 背景切换真生效
 await page.evaluate(() => document.querySelector('[data-bg="#2b2b2b"]').click());
@@ -115,7 +115,7 @@ ok(bg === '#2b2b2b', '主题背景切换真生效', bg);
 await page.evaluate(() => document.querySelector('[data-bg="#ececea"]').click());
 await sleep(1600);
 // 排版页签：字号滑杆真生效
-await page.evaluate(() => document.querySelector('[data-tab="layout"]').click());
+await page.evaluate(() => document.querySelector('#goLayout').click());
 await sleep(400);
 await page.screenshot({ path: shot('06-settings-layout') });
 const sizeBefore = (await state()).pSize;
@@ -133,7 +133,9 @@ await sleep(2000);
 s = await state();
 ok(s.pSize === sizeBefore, '原版式开关恢复预设字号', s.pSize);
 // 字体页签：切换思源细黑再切回天真体
-await page.evaluate(() => document.querySelector('[data-tab="font"]').click());
+await page.evaluate(() => document.querySelector('#setBack').click());
+await sleep(300);
+await page.evaluate(() => document.querySelector('#goFont').click());
 await sleep(400);
 await page.screenshot({ path: shot('07-settings-font') });
 await page.evaluate(() => document.querySelector('[data-font="default"]').click());
@@ -155,14 +157,14 @@ await page.mouse.click(195, 422);
 await sleep(500);
 await page.click('#rToc');
 await sleep(700);
-const tocCount = await page.$$eval('#toc a', els => els.length);
+const tocCount = await page.$$eval('.toc-item', els => els.length);
 ok(tocCount > 1000, '目录抽屉打开', `${tocCount} 项`);
 await page.screenshot({ path: shot('08-toc') });
 const secBefore = (await state()).section;
 await page.evaluate(() => {
   const toc = window.__jingpai.reader.toc;
   const idx = toc.findIndex(t => /第\s*10\s*章/.test(t.label));
-  document.querySelectorAll('#toc a')[idx].click();
+  document.querySelectorAll('.toc-item')[idx].click();
 });
 await sleep(2200);
 s = await state();
@@ -293,6 +295,8 @@ async function setAnimViaUi(mode) {
   await sleep(500);
   await page.click('#rSet');
   await sleep(500);
+  await page.evaluate(() => document.querySelector('#goAnim').click());
+  await sleep(400);
   await page.evaluate(m => document.querySelector(`[data-anim="${m}"]`).click(), mode);
   await sleep(400);
   const savedAnim = await page.evaluate(() => JSON.parse(localStorage.getItem('jingpaiSettings')).pageAnim);

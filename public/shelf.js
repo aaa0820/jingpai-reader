@@ -68,12 +68,13 @@ async function unzipEntries(buf) {
     if (dv.getUint32(off, true) !== 0x02014b50) break;
     const method = dv.getUint16(off + 10, true);
     const compSize = dv.getUint32(off + 20, true);
+    const size = dv.getUint32(off + 24, true);
     const nameLen = dv.getUint16(off + 28, true);
     const extraLen = dv.getUint16(off + 30, true);
     const commentLen = dv.getUint16(off + 32, true);
     const localOff = dv.getUint32(off + 42, true);
     const name = dec.decode(u8.subarray(off + 46, off + 46 + nameLen));
-    entries.set(name, { method, compSize, localOff });
+    entries.set(name, { method, compSize, size, localOff });
     off += 46 + nameLen + extraLen + commentLen;
   }
   async function read(name) {
@@ -182,6 +183,8 @@ export function createShelf(ctx) {
   let books = [];       // 元数据（不含封面/文件本体）
   let fileMetas = [];
   let view = { name: 'home' };
+  let navStack = [];       // 返回栈：详情/搜索/统计子页按进来处返回
+  let readerOrigin = null; // 进阅读前的页面，阅读返回回这里
   let importItems = [];
   let importSummary = null;
   let coverUrls = new Map();
@@ -324,6 +327,7 @@ export function createShelf(ctx) {
     await idbDel('books', book.id);
     localStorage.removeItem(`jingpaiData:${book.id}`);
     localStorage.removeItem('jingpaiCoverColor2:' + book.id);
+    for (const f of files) localStorage.removeItem(`jingpaiBookMeta:${book.id}:${f.format}`);
     for (const f of files) localStorage.removeItem(`jingpaiProgress:${book.id}:${f.format}`);
     coverUrls.delete(book.id); colorCache.delete(book.id);
     await reload();
@@ -380,7 +384,7 @@ export function createShelf(ctx) {
       <input type="file" id="shFileInput" accept=".epub,.txt,.pdf" multiple hidden>
       <input type="file" id="shDirInput" webkitdirectory hidden>
     </div>`;
-    root.querySelectorAll('[data-nav]').forEach(b => b.onclick = () => show({ name: b.dataset.nav }));
+    root.querySelectorAll('[data-nav]').forEach(b => b.onclick = () => show({ name: b.dataset.nav }, { clear: true }));
     bindBookEls(root);
     const cc = root.querySelector('#continueCapsule');
     if (cc) cc.onclick = () => {
@@ -625,7 +629,7 @@ export function createShelf(ctx) {
       <div id="searchOut"><div class="drawer-empty">输入关键词搜索 ${books.length} 本书</div></div>`);
     const input = root.querySelector('#shelfSearch');
     const out = root.querySelector('#searchOut');
-    root.querySelector('#searchBack').onclick = () => show({ name: 'shelf' });
+    root.querySelector('#searchBack').onclick = () => goBack();
     let timer = null;
     input.oninput = () => {
       clearTimeout(timer);
@@ -650,58 +654,342 @@ export function createShelf(ctx) {
       .concat(Object.entries(CATEGORIES).flatMap(([top, subs]) => subs.map(sub =>
         `<option value="${top}|${sub}" ${selTop === top && selSub === sub ? 'selected' : ''}>${top} / ${sub}</option>`))).join('');
   }
+  /* ---------- 详情页（照 Reeden 参考图量着做） ----------
+     顶部封面主色渐变 + 左封面右书名/作者/格式·大小 + 三栏（进度/总字数/时长），
+     白色大圆角面板四页签：统计 / 信息 / 笔记 / 目录（无书评/角色/会员限制）。
+     数据真算：时长/天数/单日最久按阅读记录，字数沿用现有口径
+     （EPUB 章节 XHTML 总字节×0.22 估算、TXT 全文真实字数、PDF 每页约 800 字估算）。 */
+  const fmtWords = n => {
+    n = Math.round(n || 0);
+    if (n >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + ' 万字';
+    return n + ' 字';
+  };
+  const fmtDate = k => k ? k.replaceAll('-', '/') : '—';
+  function bookDataOf(id) {
+    try { return JSON.parse(localStorage.getItem(`jingpaiData:${id}`) || '{}'); } catch { return {}; }
+  }
+  // 书的目录/总章数/总字数：解析一次缓存本机，详情页打开不重复解 36MB 包
+  async function bookMeta(book, file) {
+    if (!file) return null;
+    const key = `jingpaiBookMeta:${book.id}:${file.format}`;
+    try {
+      const cached = JSON.parse(localStorage.getItem(key) || 'null');
+      if (cached?.toc) return cached;
+    } catch {}
+    let blob = file.nativePath ? await nativeFileBlob(file.nativePath).catch(() => null)
+      : await idbGet('fileData', file.id);
+    if (!blob) return null;
+    const buf = await blob.arrayBuffer();
+    let meta = null;
+    if (file.format === 'epub') {
+      const zip = await unzipEntries(buf);
+      const dec = new TextDecoder();
+      const containerBuf = await zip.read('META-INF/container.xml');
+      const opfPath = containerBuf && dec.decode(containerBuf).match(/full-path="([^"]+)"/)?.[1];
+      if (!opfPath) return null;
+      const opf = new DOMParser().parseFromString(dec.decode(await zip.read(opfPath)), 'application/xml');
+      const manifest = new Map();
+      for (const item of opf.getElementsByTagName('item')) {
+        manifest.set(item.getAttribute('id'), {
+          href: item.getAttribute('href'), type: item.getAttribute('media-type') || '',
+          props: (item.getAttribute('properties') || '').split(/\s+/),
+        });
+      }
+      const sections = [];
+      for (const ref of opf.getElementsByTagName('itemref')) {
+        const item = manifest.get(ref.getAttribute('idref'));
+        if (!item) continue;
+        const path = resolvePath(opfPath, item.href);
+        sections.push({ path, href: item.href, size: zip.entries.get(path)?.size || 0 });
+      }
+      const totalSize = sections.reduce((a, x) => a + x.size, 0);
+      const toc = [];
+      const navItem = [...manifest.values()].find(i => i.props.includes('nav'));
+      if (navItem) {
+        const navPath = resolvePath(opfPath, navItem.href);
+        const doc = new DOMParser().parseFromString(dec.decode(await zip.read(navPath)), 'text/html');
+        const nav = doc.querySelector('nav') || doc.body;
+        const walk = (ol, depth) => {
+          for (const li of ol?.children || []) {
+            const a = li.querySelector(':scope > a, :scope > span');
+            if (a?.getAttribute?.('href')) {
+              const href = a.getAttribute('href');
+              const index = sections.findIndex(x => x.path === resolvePath(navPath, href));
+              toc.push({ label: a.textContent.trim(), index: index < 0 ? 0 : index, depth });
+            }
+            const sub = li.querySelector(':scope > ol');
+            if (sub) walk(sub, depth + 1);
+          }
+        };
+        walk(nav.querySelector('ol'), 0);
+      }
+      if (!toc.length) {
+        const ncxItem = [...manifest.values()].find(i => i.type.includes('dtbncx'));
+        if (ncxItem) {
+          const ncxPath = resolvePath(opfPath, ncxItem.href);
+          const doc = new DOMParser().parseFromString(dec.decode(await zip.read(ncxPath)), 'application/xml');
+          const walk = (parent, depth) => {
+            for (const np of parent.children) {
+              if (np.tagName !== 'navPoint') continue;
+              const label = np.querySelector(':scope > navLabel > text')?.textContent || '';
+              const src = np.querySelector(':scope > content')?.getAttribute('src') || '';
+              const index = sections.findIndex(x => x.path === resolvePath(ncxPath, src));
+              if (label.trim()) toc.push({ label: label.trim(), index: index < 0 ? 0 : index, depth });
+              walk(np, depth + 1);
+            }
+          };
+          const navMap = doc.getElementsByTagName('navMap')[0];
+          if (navMap) walk(navMap, 0);
+        }
+      }
+      if (!toc.length) sections.forEach((x, i) => toc.push({ label: `第 ${i + 1} 节`, index: i, depth: 0 }));
+      meta = { toc, chapters: toc.length, sections: sections.length,
+        totalChars: Math.round(totalSize * 0.22), estimated: true };
+    } else if (file.format === 'txt') {
+      let text;
+      try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
+      catch { text = new TextDecoder('gbk').decode(buf); }
+      const re = /^[\s　]*(第[0-9零一二三四五六七八九十百千两]+[章节卷回部集].{0,40}|Chapter\s+\d+.{0,40})$/gim;
+      const toc = [];
+      let m;
+      while ((m = re.exec(text))) toc.push({ label: m[1].trim(), index: toc.length, depth: 0 });
+      if (!toc.length) toc.push({ label: book.title, index: 0, depth: 0 });
+      meta = { toc, chapters: toc.length, sections: toc.length, totalChars: text.length, estimated: false };
+    } else {
+      const pdfjs = await loadPdfjs();
+      const doc = await pdfjs.getDocument({ data: buf.slice(0) }).promise;
+      const toc = Array.from({ length: doc.numPages }, (_, i) => ({ label: `第 ${i + 1} 页`, index: i, depth: 0 }));
+      meta = { toc, chapters: doc.numPages, sections: doc.numPages,
+        totalChars: doc.numPages * 800, estimated: true };
+      await doc.destroy().catch(() => {});
+    }
+    try { localStorage.setItem(key, JSON.stringify(meta)); } catch {}
+    return meta;
+  }
+
   function viewDetail(id) {
     const b = books.find(x => x.id === id);
     if (!b) return show({ name: 'home' });
     const files = filesOf(id);
-    const curFormat = b.progress?.format && files.some(f => f.format === b.progress.format)
+    let readFormat = b.progress?.format && files.some(f => f.format === b.progress.format)
       ? b.progress.format : files[0]?.format;
-    shell('shelf', `
-      <div class="list-head"><button class="back-btn" id="detailBack">‹</button><h2>详情</h2></div>
-      <div class="detail-top">${coverHtml(b, 'detail')}
-        <div class="detail-meta"><h1>${esc(b.title)}</h1>
-          <p>${esc(b.author || '佚名')}</p>
-          <p class="bc-sub">${esc(catLabel(b))} · ${files.map(f => `${f.format.toUpperCase()} ${fmtSize(f.size)}`).join(' · ')}</p>
-          ${b.progress?.percent ? `<p class="bc-sub">已读 ${Math.round(b.progress.percent)}%${b.progress.chapterTitle ? ' · ' + esc(b.progress.chapterTitle) : ''}</p>
-          <span class="br-bar"><i style="width:${Math.min(100, b.progress.percent)}%"></i></span>` : ''}
-        </div></div>
-      <div class="chip-row" style="margin:14px 0">
-        ${files.map(f => `<button class="chip ${f.format === curFormat ? 'on' : ''}" data-read-format="${f.format}">${f.format.toUpperCase()}</button>`).join('')}
+    const data = bookDataOf(id);
+    const st = data.stats || {};
+    const highlights = data.highlights || [];
+    const days = st.days || {}, dayChars = st.dayChars || {}, dayPages = st.dayPages || {};
+    const dayKeys = Object.keys(days).filter(k => days[k] > 0).sort();
+    const maxDay = dayKeys.reduce((a, k) => days[k] > (days[a] || 0) ? k : a, '');
+    const maxCharsDay = Object.keys(dayChars).filter(k => dayChars[k] > 0)
+      .reduce((a, k) => dayChars[k] > (dayChars[a] || 0) ? k : a, '');
+    const pct = b.progress?.percent || 0;
+    const pctText = pct >= 99 ? '已读完' : '读到 ' + progressText(b).replace('未读过', '0%');
+    let meta = null; // 目录/总字数异步解析后填
+    let tab = 'stats', subTab = 'stats';
+    let calCursor = new Date(); calCursor.setDate(1);
+
+    const statCell = (label, val, sub) => `<div class="bd-cell">
+      <span class="bd-cell-label">${label}</span><b>${val}</b><span class="bd-cell-sub">${sub}</span></div>`;
+    function statsGridHtml() {
+      const totalCh = meta?.chapters || 0;
+      const section = b.progress?.position?.chapter ?? -1;
+      let readCh = 0;
+      if (section >= 0 && meta?.toc) readCh = meta.toc.filter(t => t.index <= section).length;
+      else if (section >= 0) readCh = section + 1;
+      if (totalCh) readCh = Math.min(readCh, totalCh);
+      const speed = speedOf(st.chars || 0, st.totalSec || 0);
+      return `<div class="bd-grid">
+        ${statCell('已读章节', `${readCh} 章`, totalCh ? `共 ${totalCh} 章` : '章节统计中…')}
+        ${statCell('累计时长', fmtDurLong(st.totalSec || 0),
+          dayKeys.length ? `${fmtDate(dayKeys[0])} 开始阅读` : '还没开始读')}
+        ${statCell('阅读天数', `${dayKeys.length} 天`,
+          dayKeys.length ? `上次阅读 · ${fmtDate(dayKeys[dayKeys.length - 1])}` : '—')}
+        ${statCell('单日阅读最久', fmtDurLong(maxDay ? days[maxDay] : 0), fmtDate(maxDay))}
+        ${statCell('阅读字数', `${(st.chars || 0).toLocaleString()} 字`,
+          meta ? `共${meta.estimated ? '约' : ''} ${fmtWords(meta.totalChars)}` : '字数统计中…')}
+        ${statCell('单日阅读字数最多', `${(maxCharsDay ? dayChars[maxCharsDay] : 0).toLocaleString()} 字`, fmtDate(maxCharsDay))}
+        ${statCell('阅读速度', `${speed} 字/分钟`, speed ? '按累计时长算' : '读一会儿就有')}
+        ${statCell('笔记数量', `${highlights.length} 条`,
+          `${highlights.filter(h => h.note).length} 个想法`)}
       </div>
-      <button class="primary-btn wide" id="detailRead">${b.progress?.percent ? '继续阅读' : '开始阅读'}</button>
-      ${b.description ? `<section class="sh-sec"><h2>简介</h2><p class="detail-desc">${esc(b.description)}</p></section>` : ''}
-      <section class="sh-sec"><h2>分类</h2>
-        <select id="detailCat" class="wide-select">${catOptions(b.top, b.sub)}</select></section>
-      <button class="danger-btn" id="detailDelete">删除这本书</button>`);
-    let readFormat = curFormat;
-    root.querySelector('#detailBack').onclick = () => show({ name: 'shelf' });
-    root.querySelectorAll('[data-read-format]').forEach(btn => btn.onclick = () => {
-      readFormat = btn.dataset.readFormat;
-      root.querySelectorAll('[data-read-format]').forEach(x => x.classList.toggle('on', x === btn));
-    });
-    root.querySelector('#detailRead').onclick = () => openBookFile(b, readFormat);
-    root.querySelector('#detailCat').onchange = async e => {
-      const [top, sub] = e.target.value.split('|');
-      b.top = top; b.sub = sub || '';
-      await idbPut('books', b);
-      ctx.toast('分类已改');
-    };
-    root.querySelector('#detailDelete').onclick = async () => {
-      if (!confirm(`删除《${b.title}》？文件和进度都会删掉。`)) return;
-      await deleteBook(b);
-      ctx.toast('已删除');
-      show({ name: 'shelf' });
-    };
+      <p class="bd-note">字数口径：${readFormat === 'txt' ? 'TXT 按全文真实字数'
+        : readFormat === 'pdf' ? 'PDF 按每页约 800 字估算'
+        : 'EPUB 按章节文件大小估算'}；时长、天数按实际阅读记录算。</p>`;
+    }
+    function monthGroups() {
+      const groups = new Map();
+      for (const k of [...dayKeys].reverse()) {
+        const mk = k.slice(0, 7);
+        if (!groups.has(mk)) groups.set(mk, []);
+        groups.get(mk).push(k);
+      }
+      return [...groups.entries()];
+    }
+    function subStatsHtml() {
+      const groups = monthGroups();
+      if (!groups.length) return '<div class="drawer-empty">还没有阅读记录</div>';
+      return groups.map(([mk, keys]) => {
+        const sec = keys.reduce((a, k) => a + days[k], 0);
+        const chars = keys.reduce((a, k) => a + (dayChars[k] || 0), 0);
+        const maxSec = Math.max(1, ...keys.map(k => days[k]));
+        return `<div class="bd-month">
+          <div class="bd-month-head"><b>${mk.slice(0, 4)} 年 ${Number(mk.slice(5))} 月</b>
+            <span>${fmtDurLong(sec)} · ${chars.toLocaleString()} 字</span></div>
+          ${keys.map(k => `<div class="bd-day-bar">
+            <i style="width:${Math.max(18, days[k] / maxSec * 100)}%"></i>
+            <span>${Number(k.slice(8))} 日</span>
+            <em>${fmtDurLong(days[k])} · ${(dayChars[k] || 0).toLocaleString()} 字</em></div>`).join('')}
+        </div>`;
+      }).join('');
+    }
+    function subCalendarHtml() {
+      const y = calCursor.getFullYear(), m = calCursor.getMonth();
+      const n = new Date(y, m + 1, 0).getDate();
+      const firstDow = new Date(y, m, 1).getDay();
+      const cells = [];
+      for (let i = 0; i < firstDow; i++) cells.push('<i class="bd-cal-cell empty"></i>');
+      for (let d = 1; d <= n; d++) {
+        const k = dayKey(new Date(y, m, d));
+        const sec = days[k] || 0;
+        cells.push(`<div class="bd-cal-cell ${sec ? 'has' : ''}"><b>${d}</b>${
+          sec ? `<span>${fmtDur(sec)}</span>` : ''}</div>`);
+      }
+      return `<div class="bd-cal-head">
+          <button id="bdCalPrev" aria-label="上个月">‹</button>
+          <b>${y} 年 ${m + 1} 月</b>
+          <button id="bdCalNext" aria-label="下个月">›</button></div>
+        <div class="bd-cal-week">${['日', '一', '二', '三', '四', '五', '六'].map(x => `<span>${x}</span>`).join('')}</div>
+        <div class="bd-cal-grid">${cells.join('')}</div>`;
+    }
+    function subTimelineHtml() {
+      if (!dayKeys.length) return '<div class="drawer-empty">还没有阅读记录</div>';
+      return [...dayKeys].reverse().map(k => `<div class="bd-timeline-item">
+        <i></i><div><b>${fmtDate(k)}</b>
+        <p>${fmtDurLong(days[k])} · ${(dayChars[k] || 0).toLocaleString()} 字 · ${dayPages[k] || 0} 页</p></div>
+      </div>`).join('');
+    }
+    function panelHtml() {
+      if (tab === 'stats') return `
+        <section class="bd-card" id="bdStatsGrid">${statsGridHtml()}</section>
+        <section class="bd-card">
+          <div class="bd-subtabs">${[['stats', '统计'], ['calendar', '日历'], ['timeline', '时间线']]
+            .map(([k, n]) => `<button data-subtab="${k}" class="${subTab === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+          <div id="bdSubBody">${subTab === 'stats' ? subStatsHtml()
+            : subTab === 'calendar' ? subCalendarHtml() : subTimelineHtml()}</div>
+        </section>`;
+      if (tab === 'info') return `<section class="bd-card">
+        ${b.description ? `<h3 class="bd-h">简介</h3><p class="detail-desc">${esc(b.description)}</p>` : ''}
+        <h3 class="bd-h">分类</h3>
+        <select id="detailCat" class="wide-select">${catOptions(b.top, b.sub)}</select>
+        <h3 class="bd-h">格式</h3>
+        <div class="chip-row">${files.map(f =>
+          `<button class="chip ${f.format === readFormat ? 'on' : ''}" data-read-format="${f.format}">${f.format.toUpperCase()} · ${fmtSize(f.size)}</button>`).join('')}</div>
+        <h3 class="bd-h">文件</h3>
+        ${files.map(f => `<div class="me-row"><span>${esc(f.name)}</span><span class="bc-sub">${fmtSize(f.size)}</span></div>`).join('')}
+        <button class="danger-btn" id="detailDelete">删除这本书</button>
+      </section>`;
+      if (tab === 'notes') return `<section class="bd-card">
+        ${highlights.length ? [...highlights].reverse().map(h => `
+          <button class="bd-note-item" data-note-section="${h.section ?? 0}">
+            <span class="hl-dot" style="background:${{ yellow: 'rgba(255,224,130,.9)', green: 'rgba(170,230,170,.9)', blue: 'rgba(165,205,255,.9)', pink: 'rgba(255,190,210,.95)' }[h.color] || 'rgba(255,224,130,.9)'}"></span>
+            <span class="bd-note-main"><b>${esc((h.text || '').slice(0, 80))}</b>
+            ${h.note ? `<span class="bd-note-text">${esc(h.note)}</span>` : ''}
+            <span class="bc-sub">${esc(h.chapterTitle || '')}</span></span>
+          </button>`).join('')
+          : '<div class="drawer-empty">还没有笔记，阅读时长按选字即可划线、加笔记</div>'}
+      </section>`;
+      return `<section class="bd-card" id="bdToc">
+        ${meta ? meta.toc.map(t => `<button class="bd-toc-item ${
+            (b.progress?.position?.chapter ?? -1) === t.index ? 'on' : ''}"
+            data-toc-index="${t.index}" style="padding-left:${4 + (t.depth || 0) * 16}px">${esc(t.label)}</button>`).join('')
+          : '<div class="drawer-empty">目录解析中…</div>'}
+      </section>`;
+    }
+    function render() {
+      const curFile = files.find(f => f.format === readFormat) || files[0];
+      shell('shelf', `
+      <div class="bd-head" id="bdHead">
+        <div class="bd-topbar">
+          <button class="bd-back" id="detailBack" aria-label="返回">←</button>
+          <button class="bd-more" id="detailMore" aria-label="更多">${DOTS}</button>
+        </div>
+        <div class="bd-hero">${coverHtml(b, 'detail')}
+          <div class="bd-meta"><h1>${esc(b.title)}</h1>
+            <p class="bd-author">${esc(b.author || '佚名')}</p>
+            <p class="bd-format">${curFile ? `${curFile.format.toUpperCase()} · ${fmtSize(curFile.size)}` : ''}</p>
+          </div></div>
+        <div class="bd-triple">
+          <div><span>阅读进度</span><b>${pctText}</b></div>
+          <div><span>总字数</span><b id="bdTotalWords">${meta ? (meta.estimated ? '约 ' : '') + fmtWords(meta.totalChars) : '统计中…'}</b></div>
+          <div><span>阅读时长</span><b>${fmtDurLong(st.totalSec || 0)}</b></div>
+        </div>
+        <button class="bd-read" id="detailRead">${pct ? '继续阅读' : '开始阅读'}</button>
+      </div>
+      <div class="bd-panel">
+        <div class="bd-tabs">${[['stats', '统计'], ['info', '信息'], ['notes', '笔记'], ['toc', '目录']]
+          .map(([k, n]) => `<button data-tab="${k}" class="${tab === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+        <div id="bdPanelBody">${panelHtml()}</div>
+      </div>`, { cls: 'detail-page' });
+      coverColor(b).then(col => {
+        const head = root.querySelector('#bdHead');
+        if (col && head) head.style.setProperty('--bd-color', col);
+      });
+      root.querySelector('#detailBack').onclick = () => goBack();
+      root.querySelector('#detailMore').onclick = () => bookActionSheet(b);
+      root.querySelector('#detailRead').onclick = () => openBookFile(b, readFormat);
+      root.querySelectorAll('[data-tab]').forEach(btn => btn.onclick = () => { tab = btn.dataset.tab; render(); });
+      root.querySelectorAll('[data-subtab]').forEach(btn => btn.onclick = () => { subTab = btn.dataset.subtab; render(); });
+      root.querySelector('#bdCalPrev')?.addEventListener('click', () => {
+        calCursor.setMonth(calCursor.getMonth() - 1); render();
+      });
+      root.querySelector('#bdCalNext')?.addEventListener('click', () => {
+        calCursor.setMonth(calCursor.getMonth() + 1); render();
+      });
+      root.querySelectorAll('[data-read-format]').forEach(btn => btn.onclick = async () => {
+        readFormat = btn.dataset.readFormat;
+        meta = null; render();
+        meta = await bookMeta(b, files.find(f => f.format === readFormat)).catch(() => null);
+        if (view.name === 'detail' && view.id === id) render();
+      });
+      const cat = root.querySelector('#detailCat');
+      if (cat) cat.onchange = async e => {
+        const [top, sub] = e.target.value.split('|');
+        b.top = top; b.sub = sub || '';
+        await idbPut('books', b);
+        ctx.toast('分类已改');
+      };
+      const del = root.querySelector('#detailDelete');
+      if (del) del.onclick = async () => {
+        if (!confirm(`删除《${b.title}》？文件和进度都会删掉。`)) return;
+        await deleteBook(b);
+        ctx.toast('已删除');
+        show({ name: 'shelf' });
+      };
+      root.querySelectorAll('[data-toc-index]').forEach(btn => btn.onclick = () =>
+        openBookFile(b, readFormat, Number(btn.dataset.tocIndex)));
+      root.querySelectorAll('[data-note-section]').forEach(btn => btn.onclick = () =>
+        openBookFile(b, readFormat, Number(btn.dataset.noteSection)));
+    }
+    render();
+    bookMeta(b, files.find(f => f.format === readFormat)).then(m => {
+      meta = m;
+      if (view.name === 'detail' && view.id === id) render();
+    }).catch(() => {});
   }
 
-  async function openBookFile(book, format) {
+  async function openBookFile(book, format, targetSection = null) {
+    readerOrigin = { ...view };
     const files = filesOf(book.id);
     const meta = files.find(f => f.format === format) || files[0];
     if (!meta) return ctx.toast('这本书没有文件');
     let blob = meta.nativePath ? await nativeFileBlob(meta.nativePath).catch(() => null)
       : await idbGet('fileData', meta.id);
     if (!blob) return ctx.toast('文件读不出来，可能已被清理');
-    ctx.openReader(book, meta, blob);
+    book._fileSize = meta.size;
+    if (book.hasCover && !book._coverUrl) {
+      const cover = await idbGet('covers', book.id).catch(() => null);
+      if (cover) book._coverUrl = URL.createObjectURL(cover);
+    }
+    ctx.openReader(book, meta, blob, targetSection);
   }
 
   /* ---------- 导入：批量/文件夹扫描 → 自动分类预览 → 确认入库 ---------- */
@@ -787,7 +1075,7 @@ export function createShelf(ctx) {
       <button class="chip wide-chip" id="importDir">导入整个文件夹（扫描子目录）</button>
       <div id="importProgress" hidden></div>
       <div id="importPreview"></div>`);
-    root.querySelector('#importBack').onclick = () => show({ name: 'shelf' });
+    root.querySelector('#importBack').onclick = () => goBack();
     const input = root.querySelector('#shFileInput');
     const dir = root.querySelector('#shDirInput');
     root.querySelector('#importDrop').onclick = () => isNative() ? nativePick(false) : input.click();
@@ -1138,7 +1426,7 @@ export function createShelf(ctx) {
           <p class="bc-sub">${agg.dayPages[k] || 0} 页 · 约 ${agg.dayChars[k] || 0} 字${titles.length ? ' · ' + esc(titles.join('、')) : ''}</p>
         </div>`;
       }).join('') : '<div class="drawer-empty">还没有阅读记录</div>'}`);
-    root.querySelector('#calBack').onclick = () => show({ name: 'stats' });
+    root.querySelector('#calBack').onclick = () => goBack();
   }
   function viewStatsBooks() {
     const agg = aggregateStats();
@@ -1153,7 +1441,7 @@ export function createShelf(ctx) {
           <span class="bc-sub">${fmtDurLong(s.totalSec || 0)} · ${s.pages || 0} 页 · 已读 ${progressText(b)}</span></span>
           <span class="bc-progress">${speedOf(s.chars || 0, s.totalSec || 0) || ''}${speedOf(s.chars || 0, s.totalSec || 0) ? ' 字/分' : ''}</span>
         </div>`).join('') : '<div class="drawer-empty">还没有书</div>'}`);
-    root.querySelector('#bsBack').onclick = () => show({ name: 'stats' });
+    root.querySelector('#bsBack').onclick = () => goBack();
   }
   async function viewMe() {
     const totalBytes = fileMetas.reduce((s, f) => s + (f.size || 0), 0);
@@ -1201,13 +1489,28 @@ export function createShelf(ctx) {
     };
   }
 
-  function show(v) {
+  // 界面返回钮与系统返回键共用：先关菜单/面板，再按栈返回，首页返回 'exit' 交上层双击退出
+  function goBack() {
+    if (root.querySelector('.sheet-wrap')) { closeSheet(); return 'sheet'; }
+    const panel = root.querySelector('#catPanel');
+    if (panel && !panel.hidden) { panel.hidden = true; return 'panel'; }
+    const prev = navStack.pop();
+    if (prev) { show(prev, { replace: true }); return prev.name; }
+    if (view.name !== 'home') { show({ name: 'home' }, { replace: true }); return 'home'; }
+    return 'exit';
+  }
+  function show(v, opts = {}) {
     // 旧入口兼容：list/cats 映射到新书架页（分类下拉）
     if (v.name === 'list') {
       shelfFilter.top = v.top || ''; shelfFilter.sub = v.sub || '';
       v = { name: 'shelf' };
     }
     if (v.name === 'cats') v = { name: 'shelf' };
+    if (opts.clear) navStack = [];
+    else if (!opts.replace && view && JSON.stringify(view) !== JSON.stringify(v)) {
+      navStack.push({ ...view });
+      if (navStack.length > 30) navStack.shift();
+    }
     view = v;
     if (v.name === 'shelf') listState.shown = PAGE_SIZE;
     if (v.name === 'home') viewHome();
@@ -1226,10 +1529,16 @@ export function createShelf(ctx) {
       try { await reload(); } catch (e) { console.error('书库读取失败，先显示空书架', e); }
       // 清掉上次导入没入库就退出的原生暂存文件
       if (isNative()) cleanupOrphans(fileMetas.map(f => f.nativePath).filter(Boolean));
-      show({ name: 'home' });
+      show({ name: 'home' }, { replace: true });
     },
     show,
-    async refresh() { await reload(); show(view.name === 'detail' ? { name: 'home' } : view); },
+    goBack,
+    async refresh() { await reload(); show(view, { replace: true }); },
+    // 阅读返回：回进来处（首页/书架/详情），数据刷新后重渲染
+    async returnFromReader() {
+      await reload();
+      show(readerOrigin || { name: 'home' }, { replace: true });
+    },
     get books() { return books; },
     get fileMetas() { return fileMetas; },
     // 阅读进度回写（app.js 在 relocate/返回时调用）

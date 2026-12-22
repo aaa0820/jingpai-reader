@@ -87,3 +87,10 @@ export function nativeTtsStop() {
   ttsPending = null;
   safe(() => plugin()?.ttsStop());
 }
+
+export function onBackButton(cb) {
+  safe(() => plugin()?.addListener('backButton', () => cb()));
+}
+export function nativeExitApp() {
+  safe(() => plugin()?.exitApp());
+}

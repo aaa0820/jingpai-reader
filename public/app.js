@@ -4,7 +4,7 @@
 // 以后接云端书库时换成书库接口地址即可。也可以在打开屏手动选本地 EPUB。
 import { createEpubReader } from './epub-reader.js';
 import { createShelf } from './shelf.js';
-import { isNative, nativeKeepAwake, nativeImmersive, onVolumeKey, nativeSetVolumeKeys, nativeTtsSpeak, nativeTtsStop } from './native.js';
+import { isNative, nativeKeepAwake, nativeImmersive, onVolumeKey, nativeSetVolumeKeys, nativeTtsSpeak, nativeTtsStop, onBackButton, nativeExitApp } from './native.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -77,10 +77,14 @@ function saveBookData() {
   if (dataKey) localStorage.setItem(dataKey, JSON.stringify(bookData));
 }
 function updateStatsRow() {
-  const el = $('#rStats');
-  if (!el) return;
-  const pct = loc ? Math.round(loc.fraction * 100) : 0;
-  el.textContent = `已读 ${pct}% · 累计 ${fmtDur(bookData.stats.totalSec)} · 今日 ${fmtDur(bookData.stats.days[todayStr()] || 0)}`;
+  const st = bookData.stats;
+  const dur = $('#rStatDur'); if (!dur) return;
+  dur.textContent = fmtDur(st.totalSec).replace('分钟', ' 分钟').replace('秒', ' 秒').replace('小时', ' 小时');
+  const pct = loc ? loc.fraction * 100 : 0;
+  $('#rStatPct').textContent = (pct >= 10 ? pct.toFixed(1) : pct.toFixed(2)) + ' %';
+  $('#rStatSpeed').textContent = (st.totalSec >= 20 && st.chars > 0
+    ? Math.round(st.chars / (st.totalSec / 60)) : 0) + ' 字/分钟';
+  $('#rStatNotes').textContent = (bookData.highlights?.length || 0) + ' 条';
 }
 function startStats() {
   clearInterval(statsTimer);
@@ -159,56 +163,127 @@ async function enterReaderImmersive() {
   await resized;
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 }
+/* 全 App 返回：系统返回键与界面返回钮一致。
+   阅读页先关菜单/抽屉/弹窗，再回进来处（首页/书架/详情）；
+   书架侧走导航栈，首页双击退出。 */
+let lastExitPress = 0;
+async function handleBack() {
+  if (reader || textReader) {
+    const panel = document.querySelector('.toc,.search-wrap,.set-wrap,.note-wrap,.sel-menu,.tts-panel');
+    if (panel) { panel.remove(); return 'panel'; }
+    if ($('#reader')?.classList.contains('menu-open')) { toggleMenu(false); return 'menu'; }
+    await saveProgress();
+    await showShelf();
+    return 'reader';
+  }
+  const r = shelf ? shelf.goBack() : 'exit';
+  if (r === 'exit') {
+    const now = Date.now();
+    if (now - lastExitPress < 2000) { nativeExitApp(); return 'exit'; }
+    lastExitPress = now;
+    toast('再按一次退出');
+    return 'exit-hint';
+  }
+  return r;
+}
 async function showShelf() {
   cleanupReader();
   currentBook = null;
-  if (shelf) { await shelf.refresh(); shelf.show({ name: 'home' }); }
+  if (shelf) await shelf.returnFromReader();
   // 书架先盖住阅读页再恢复系统栏，视口收缩只影响书架自身安全区内边距
   if (isNative()) nativeImmersive(false);
 }
 const showOpenScreen = showShelf;
 
-async function openBook(buffer, fallbackTitle = '', opts = {}) {
-  currentBook = opts.bookId ? { id: opts.bookId, title: fallbackTitle, format: opts.format || 'epub' } : null;
-  bookTitle = fallbackTitle;
-  $('#app').innerHTML = `
+/* 阅读界面（照 Reeden 参考图）：顶栏左返回、右书签/搜索/目录；
+   底栏四栏统计 + 上一章/滑杆/下一章 + 目录/夜间/设置，朗读右下悬浮耳机钮 */
+const RICONS = {
+  back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12H4M10 6l-6 6 6 6"/></svg>',
+  bookmark: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M6 3.5h12V21l-6-4.2L6 21Z"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>',
+  menu: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h16M4 17h16"/></svg>',
+  toc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><circle cx="4.5" cy="18" r="1" fill="currentColor"/></svg>',
+  moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5Z"/></svg>',
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>',
+  headphone: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 15v-2a8 8 0 0 1 16 0v2"/><rect x="3" y="14" width="4.5" height="7" rx="2"/><rect x="16.5" y="14" width="4.5" height="7" rx="2"/></svg>',
+};
+function readerChromeHtml() {
+  return `
   <div class="reader${isDark(settings.bg) ? ' on-dark' : ''}" id="reader" style="--reader-bg:${settings.bg}">
     <div class="reader-bar">
-      <button class="back" id="rBack">‹ 返回</button>
-      <span class="rt" id="rTitle">${esc(bookTitle)}</span>
-      <span class="rch" id="rChapter"></span>
+      <button class="r-icon-btn" id="rBack" aria-label="返回">${RICONS.back}</button>
+      <span class="r-bar-spacer"></span>
+      <button class="r-icon-btn" id="rBookmarkTop" aria-label="书签">${RICONS.bookmark}</button>
+      <button class="r-icon-btn" id="rSearch" aria-label="搜索">${RICONS.search}</button>
+      <button class="r-icon-btn" id="rTocTop" aria-label="目录">${RICONS.menu}</button>
     </div>
     <div class="reader-body" id="rBody"><div class="boot">正在打开…</div></div>
     <div class="reader-header hide" id="rHeader"></div>
     <div class="reader-status"><span id="rClock"></span><span id="rPage"></span></div>
+    <button class="tts-fab" id="rTts" aria-label="朗读">${RICONS.headphone}</button>
     <div class="reader-foot">
-      <div class="stats-row" id="rStats"></div>
-      <div class="progress-row"><span id="rPct">0%</span>
+      <div class="r-stats4">
+        <div><b id="rStatDur">0 秒</b><span>阅读时长</span></div>
+        <div><b id="rStatPct">0%</b><span>阅读进度</span></div>
+        <div><b id="rStatSpeed">0 字/分钟</b><span>阅读速度</span></div>
+        <div><b id="rStatNotes">0 条</b><span>笔记</span></div>
+      </div>
+      <div class="progress-row">
+        <button class="r-ch-btn" id="rPrevCh">上一章</button>
         <input type="range" id="rSeek" min="0" max="1000" value="0">
-        <span id="rSeekCh"></span></div>
+        <button class="r-ch-btn" id="rNextCh">下一章</button>
+      </div>
       <div class="menu-actions">
-        <button id="rToc"><span class="mi">☰</span>目录</button>
-        <button id="rSearch"><span class="mi">⌕</span>搜索</button>
-        <button id="rPrev"><span class="mi">‹</span>上一页</button>
-        <button id="rNext"><span class="mi">›</span>下一页</button>
-        <button id="rTts"><span class="mi">▶</span>朗读</button>
-        <button id="rSet"><span class="mi">Aa</span>设置</button>
+        <button id="rToc"><span class="mi">${RICONS.toc}</span>目录</button>
+        <button id="rNight"><span class="mi">${RICONS.moon}</span>夜间</button>
+        <button id="rSet"><span class="mi">${RICONS.gear}</span>设置</button>
       </div>
     </div>
   </div>`;
-  $('#reader').classList.add('hide-header');
+}
+async function toggleNight() {
+  settings.night = !settings.night;
+  if (settings.night) {
+    if (!isDark(settings.bg)) settings.prevBg = settings.bg;
+    settings.bg = '#2b2b2b';
+  } else {
+    settings.bg = settings.prevBg && !isDark(settings.prevBg) ? settings.prevBg : '#ececea';
+  }
+  await applySettings(true);
+  toast(settings.night ? '夜间模式' : '白昼模式');
+}
+function bindReaderChrome({ onSeek, onPrevCh, onNextCh, onBookmark, onSearch }) {
   updateClock();
+  clearInterval(clockTimer);
   clockTimer = setInterval(updateClock, 20000);
-  $('#rBack').onclick = async () => { await saveProgress(); showShelf(); };
+  $('#rBack').onclick = () => showShelf();
+  $('#rBookmarkTop').onclick = onBookmark;
+  $('#rSearch').onclick = onSearch;
+  $('#rTocTop').onclick = () => showToc('toc');
   $('#rToc').onclick = () => showToc('toc');
-  $('#rSearch').onclick = showSearch;
+  $('#rNight').onclick = toggleNight;
+  $('#rSet').onclick = () => showSettings('main');
   $('#rTts').onclick = toggleTtsPanel;
-  $('#rSet').onclick = () => showSettings('theme');
-  $('#rPrev').onclick = () => reader?.turnAnimated(-1);
-  $('#rNext').onclick = () => reader?.turnAnimated(1);
+  $('#rPrevCh').onclick = onPrevCh;
+  $('#rNextCh').onclick = onNextCh;
   const seek = $('#rSeek');
-  seek.oninput = () => { $('#rPct').textContent = Math.round(seek.value / 10) + '%'; };
-  seek.onchange = () => reader?.gotoFraction(seek.value / 1000);
+  seek.oninput = () => { $('#rStatPct').textContent = (seek.value / 10).toFixed(seek.value % 10 ? 1 : 0) + ' %'; };
+  seek.onchange = () => onSeek(seek.value / 1000);
+  updateStatsRow();
+}
+
+async function openBook(buffer, fallbackTitle = '', opts = {}) {
+  currentBook = opts.bookId ? { id: opts.bookId, title: fallbackTitle, format: opts.format || 'epub', ...(opts.bookInfo || {}) } : null;
+  bookTitle = fallbackTitle;
+  $('#app').innerHTML = readerChromeHtml();
+  $('#reader').classList.add('hide-header');
+  bindReaderChrome({
+    onSeek: f => reader?.gotoFraction(f),
+    onPrevCh: () => gotoChapterDelta(-1),
+    onNextCh: () => gotoChapterDelta(1),
+    onBookmark: () => { const bm = addBookmark(); toast(bm ? '书签已添加' : '还没定位到位置'); },
+    onSearch: showSearch,
+  });
 
   await enterReaderImmersive();
   const progressKey = currentBook?.id ? `jingpaiProgress:${currentBook.id}:${currentBook.format}` : 'jingpaiProgress';
@@ -229,8 +304,8 @@ async function openBook(buffer, fallbackTitle = '', opts = {}) {
       }),
     });
     syncVolumeKeys();
+    if (opts.targetSection != null) await reader.gotoSection(opts.targetSection, 0);
     bookTitle = reader.book.title || bookTitle;
-    $('#rTitle').textContent = bookTitle;
     loadBookData();
     reader.setAnnotations(bookData.highlights);
     applyBrightness();
@@ -249,13 +324,10 @@ function onRelocate(l) {
   const showHeader = !l.fullbleed && !l.fixed && (settings.mode === 'scroll' || l.page > 0);
   $('#rHeader').textContent = l.chapterTitle || '';
   r.classList.toggle('hide-header', !showHeader || !l.chapterTitle);
-  $('#rChapter').textContent = l.chapterTitle || '';
-  $('#rSeekCh').textContent = l.chapterTitle || '';
   $('#rPage').textContent = settings.mode === 'paginated'
     ? `${l.page + 1} / ${l.pageCount}` : `${Math.round(l.fraction * 100)}%`;
   if (document.activeElement !== $('#rSeek')) {
     $('#rSeek').value = Math.round(l.fraction * 1000);
-    $('#rPct').textContent = Math.round(l.fraction * 100) + '%';
   }
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveProgress, 800);
@@ -342,73 +414,159 @@ document.addEventListener('visibilitychange', () => {
 });
 
 /* ---------- 目录抽屉三页签：目录 / 书签 / 笔记（不新增重复入口） ---------- */
-function showToc(tab = 'toc') {
+async function gotoChapterDelta(delta) {
+  if (textReader) return gotoTextChapter(textReader.chapter + delta);
   if (!reader) return;
+  const cur = loc?.tocIndex ?? 0;
+  const target = reader.toc[Math.max(0, Math.min(reader.toc.length - 1, cur + delta))];
+  if (target) await reader.gotoSection(target.index, 0);
+}
+function tocItems() {
+  if (reader) return reader.toc.map(t => ({ label: t.label, index: t.index, depth: t.depth || 0 }));
+  if (textReader) return textReader.chapters.map((c, i) => ({ label: c.title, index: i, depth: 0 }));
+  return [];
+}
+function curTocPos() {
+  if (reader) return loc?.tocIndex ?? 0;
+  if (textReader) return textReader.chapter;
+  return 0;
+}
+async function gotoTocPos(i) {
+  const items = tocItems();
+  const t = items[i];
+  if (!t) return;
+  if (reader) await reader.gotoToc(i);
+  else if (textReader) await gotoTextChapter(t.index);
+}
+function bookMetaCached() {
+  if (!currentBook?.id) return null;
+  try { return JSON.parse(localStorage.getItem(`jingpaiBookMeta:${currentBook.id}:${currentBook.format}`) || 'null'); }
+  catch { return null; }
+}
+function fmtWordsR(n) {
+  n = Math.round(n || 0);
+  return n >= 10000 ? (n / 10000).toFixed(1).replace(/\.0$/, '') + ' 万字' : n + ' 字';
+}
+function fmtSizeR(n) {
+  if (!n) return '';
+  return n > 1e6 ? (n / 1e6).toFixed(2) + ' MB' : Math.round(n / 1e3) + ' KB';
+}
+/* 目录面板（照 Reeden 参考图）：小封面+书名/作者/进度·总字数·格式·大小，
+   页签 信息/目录/笔记/统计，已读 x/y 章，当前章灰底高亮 */
+function showToc(tab = 'toc') {
+  if (!reader && !textReader) return;
+  if (tab === 'bookmark' || tab === 'note') tab = 'notes';
   toggleMenu(false);
   document.querySelector('.toc')?.remove();
-  const cur = loc?.tocIndex ?? -1;
+  const items = tocItems();
+  const cur = curTocPos();
+  const meta = bookMetaCached();
+  const totalChars = meta?.totalChars
+    || (reader ? Math.round((reader.book?.totalSize || 0) * 0.22)
+      : textReader?.format === 'txt' ? textReader.totalChars : (textReader?.chapters.length || 0) * 800);
+  const pct = loc ? loc.fraction * 100 : 0;
+  const info = currentBook || {};
   let bodyHtml = '';
   if (tab === 'toc') {
-    bodyHtml = reader.toc.map((t, i) => `<a href="#" data-i="${i}" class="${i === cur ? 'on' : ''}"
-      style="padding-left:${6 + (t.depth || 0) * 16}px">${esc(t.label)}</a>`).join('');
-  } else if (tab === 'bookmark') {
+    bodyHtml = `<div class="toc-read-line">已读 ${Math.min(cur + 1, items.length)} / ${items.length} 章</div>
+      <div class="toc-list">${items.map((t, i) => `
+        <button class="toc-item ${i === cur ? 'on' : ''}" data-i="${i}"
+          style="padding-left:${18 + t.depth * 16}px">${esc(t.label)}</button>`).join('')}</div>`;
+  } else if (tab === 'info') {
+    bodyHtml = `<div class="toc-info">
+      ${info.description ? `<h3>简介</h3><p>${esc(info.description)}</p>` : ''}
+      <h3>信息</h3>
+      <div class="toc-info-row"><span>作者</span><b>${esc(info.author || '佚名')}</b></div>
+      <div class="toc-info-row"><span>分类</span><b>${esc(info.category || '—')}</b></div>
+      <div class="toc-info-row"><span>格式</span><b>${esc((info.format || '').toUpperCase())}${info.size ? ' · ' + fmtSizeR(info.size) : ''}</b></div>
+      <div class="toc-info-row"><span>总字数</span><b>${meta && !meta.estimated ? '' : '约 '}${fmtWordsR(totalChars)}</b></div>
+      <div class="toc-info-row"><span>章节</span><b>${items.length} 章</b></div>
+      <div class="toc-info-row"><span>阅读进度</span><b>${pct.toFixed(2)}%</b></div>
+    </div>`;
+  } else if (tab === 'notes') {
+    const hl = bookData.highlights || [], bm = bookData.bookmarks || [];
     bodyHtml = `<button class="drawer-add" id="bmAdd">＋ 添加书签（当前位置）</button>` +
-      (bookData.bookmarks.length ? [...bookData.bookmarks].reverse().map(b => `
-        <div class="drawer-item" data-bm="${b.id}">
-          <div class="di-main"><div class="di-title">${esc(b.chapterTitle || '书签')} · 第${(b.page ?? 0) + 1}页</div>
-          <div class="di-sub">${esc(b.excerpt || '')}</div></div>
-          <button class="di-del" data-bm-del="${b.id}" aria-label="删除书签">✕</button>
-        </div>`).join('') : '<div class="drawer-empty">还没有书签</div>');
+      (hl.length || bm.length ? `
+        ${[...hl].reverse().map(h => `
+          <div class="drawer-item" data-hl="${h.id}">
+            <span class="hl-dot" style="background:${HL_COLORS.find(c => c.id === h.color)?.css || HL_COLORS[0].css}"></span>
+            <div class="di-main"><div class="di-title">${esc((h.text || '').slice(0, 60))}</div>
+            ${h.note ? `<div class="di-note">${esc(h.note)}</div>` : ''}
+            <div class="di-sub">${esc(h.chapterTitle || '')}</div></div>
+            <button class="di-del" data-hl-del="${h.id}" aria-label="删除划线">✕</button>
+          </div>`).join('')}
+        ${[...bm].reverse().map(b => `
+          <div class="drawer-item" data-bm="${b.id}">
+            <div class="di-main"><div class="di-title">🔖 ${esc(b.chapterTitle || '书签')}</div>
+            <div class="di-sub">${esc(b.excerpt || '')}</div></div>
+            <button class="di-del" data-bm-del="${b.id}" aria-label="删除书签">✕</button>
+          </div>`).join('')}`
+        : '<div class="drawer-empty">还没有笔记，长按选字即可划线</div>');
   } else {
-    bodyHtml = bookData.highlights.length ? [...bookData.highlights].reverse().map(h => `
-      <div class="drawer-item" data-hl="${h.id}">
-        <span class="hl-dot" style="background:${HL_COLORS.find(c => c.id === h.color)?.css || HL_COLORS[0].css}"></span>
-        <div class="di-main"><div class="di-title">${esc(h.text.slice(0, 60))}</div>
-        ${h.note ? `<div class="di-note">${esc(h.note)}</div>` : ''}
-        <div class="di-sub">${esc(h.chapterTitle || '')}</div></div>
-        <button class="di-del" data-hl-del="${h.id}" aria-label="删除划线">✕</button>
-      </div>`).join('') : '<div class="drawer-empty">长按选字即可划线、加笔记</div>';
+    const st = bookData.stats;
+    const days = Object.keys(st.days || {}).filter(k => st.days[k] > 0);
+    const speed = st.totalSec >= 20 && st.chars > 0 ? Math.round(st.chars / (st.totalSec / 60)) : 0;
+    const cell = (l, v, sub) => `<div class="bd-cell"><span class="bd-cell-label">${l}</span><b>${v}</b><span class="bd-cell-sub">${sub}</span></div>`;
+    bodyHtml = `<div class="bd-grid toc-stats">
+      ${cell('已读章节', `${Math.min(cur + 1, items.length)} 章`, `共 ${items.length} 章`)}
+      ${cell('累计时长', fmtDur(st.totalSec), days.length ? `${days.sort()[0].replaceAll('-', '/')} 开始阅读` : '还没开始读')}
+      ${cell('阅读天数', `${days.length} 天`, '')}
+      ${cell('阅读字数', `${(st.chars || 0).toLocaleString()} 字`, `共约 ${fmtWordsR(totalChars)}`)}
+      ${cell('阅读速度', `${speed} 字/分钟`, '')}
+      ${cell('笔记数量', `${(bookData.highlights || []).length} 条`, `${(bookData.highlights || []).filter(h => h.note).length} 个想法`)}
+    </div>`;
   }
   document.body.insertAdjacentHTML('beforeend', `<div class="toc" id="toc"><div class="toc-panel">
-    <div class="seg drawer-seg">
-      <button data-dtab="toc" class="${tab === 'toc' ? 'on' : ''}">目录</button>
-      <button data-dtab="bookmark" class="${tab === 'bookmark' ? 'on' : ''}">书签</button>
-      <button data-dtab="note" class="${tab === 'note' ? 'on' : ''}">笔记</button>
+    <div class="toc-head">
+      <div class="toc-cover">${info.coverUrl ? `<img src="${info.coverUrl}" alt="">` : esc((bookTitle || '书').slice(0, 1))}</div>
+      <div class="toc-head-main">
+        <div class="toc-book-title">${esc(bookTitle)} <span>›</span></div>
+        <div class="toc-book-sub">${esc(info.author || '佚名')}</div>
+        <div class="toc-book-sub">${pct > 0 ? '已读 ' + pct.toFixed(2) + '%' : '未读过'} · ${fmtWordsR(totalChars)}${info.format ? ' · ' + esc(info.format.toUpperCase()) : ''}${info.size ? ' · ' + fmtSizeR(info.size) : ''}</div>
+      </div>
     </div>
+    <div class="toc-tabs">${[['info', '信息'], ['toc', '目录'], ['notes', '笔记'], ['stats', '统计']]
+      .map(([k, n]) => `<button data-dtab="${k}" class="${tab === k ? 'on' : ''}">${n}</button>`).join('')}</div>
     <div class="drawer-body">${bodyHtml}</div>
     </div></div>`);
   const panel = $('.toc-panel');
-  if (tab === 'toc') panel.querySelector('a.on')?.scrollIntoView({ block: 'center' });
+  if (tab === 'toc') panel.querySelector('.toc-item.on')?.scrollIntoView({ block: 'center' });
   panel.querySelectorAll('[data-dtab]').forEach(b => b.onclick = e => { e.stopPropagation(); showToc(b.dataset.dtab); });
   const addBtn = $('#bmAdd');
-  if (addBtn) addBtn.onclick = e => { e.stopPropagation(); addBookmark(); showToc('bookmark'); };
+  if (addBtn) addBtn.onclick = e => {
+    e.stopPropagation();
+    if (reader) addBookmark(); else addTextBookmark();
+    showToc('notes');
+  };
   $('#toc').onclick = async e => {
     if (e.target.closest('[data-dtab]') || e.target.closest('#bmAdd')) return;
     const bmDel = e.target.closest('[data-bm-del]');
     if (bmDel) {
       bookData.bookmarks = bookData.bookmarks.filter(b => b.id !== bmDel.dataset.bmDel);
-      saveBookData(); showToc('bookmark'); toast('书签已删除'); return;
+      saveBookData(); showToc('notes'); toast('书签已删除'); return;
     }
     const hlDel = e.target.closest('[data-hl-del]');
     if (hlDel) {
       bookData.highlights = bookData.highlights.filter(h => h.id !== hlDel.dataset.hlDel);
-      saveBookData(); reader.setAnnotations(bookData.highlights);
-      showToc('note'); toast('划线已删除'); return;
+      saveBookData(); reader?.setAnnotations(bookData.highlights);
+      showToc('notes'); toast('划线已删除'); return;
     }
-    const a = e.target.closest('a[data-i]');
-    if (a) { e.preventDefault(); reader.gotoToc(Number(a.dataset.i)); $('#toc').remove(); return; }
+    const item = e.target.closest('[data-i]');
+    if (item) { await gotoTocPos(Number(item.dataset.i)); $('#toc').remove(); return; }
     const bm = e.target.closest('[data-bm]');
     if (bm) {
       const b = bookData.bookmarks.find(x => x.id === bm.dataset.bm);
       $('#toc').remove();
-      if (b) await reader.gotoSection(b.section, b.within || 0);
+      if (b && reader) await reader.gotoSection(b.section, b.within || 0);
+      else if (b) await gotoTextChapter(b.section);
       return;
     }
     const hl = e.target.closest('[data-hl]');
     if (hl) {
       const h = bookData.highlights.find(x => x.id === hl.dataset.hl);
       $('#toc').remove();
-      if (h && !(await reader.gotoAnchor(h))) toast('这条划线定位不到了');
+      if (h && reader && !(await reader.gotoAnchor(h))) toast('这条划线定位不到了');
+      else if (h && textReader) await gotoTextChapter(h.section || 0);
       return;
     }
     if (e.target === $('#toc')) $('#toc').remove();
@@ -748,25 +906,155 @@ function jumpSentence(delta) {
   speakCurrent();
 }
 
-/* ---------- 设置浮卡三页签 ---------- */
-let setTab = 'theme';
-function showSettings(tab = setTab) {
+/* 设置面板（照 Reeden 参考图）：底部大面板，亮度/字号/间距大滑杆，
+   字体/排版入口，阅读主题色卡横排，翻页方式+更多设置；子页收现有功能不丢 */
+let setTab = 'main';
+const READER_THEMES = [
+  { bg: '#e8f0e4', name: '淡绿' }, { bg: '#f7ead0', name: '淡黄' },
+  { bg: '#ffffff', name: '纯白' }, { bg: '#ececea', name: '纸白' },
+  { bg: '#f9e8e4', name: '淡粉' }, { bg: '#f3e8d8', name: '暖纸' },
+  { bg: '#2b2b2b', name: '深色' },
+];
+const ANIM_NAMES = { simulation: '经典仿真', slide: '滑动', cover: '覆盖', none: '无动画' };
+function bigSlider(id, left, right, min, max, step, value, thumbText) {
+  const pct = (value - min) / (max - min) * 100;
+  return `<div class="big-slider" id="${id}Wrap">
+    <span class="bs-left">${left}</span>
+    <input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${value}">
+    <span class="bs-thumb" id="${id}Thumb" style="left:${pct}%">${thumbText}</span>
+    <span class="bs-right">${right}</span>
+  </div>`;
+}
+function bindBigSlider(id, fmt, onInput) {
+  const input = document.querySelector('#' + id);
+  const thumb = document.querySelector('#' + id + 'Thumb');
+  const sync = () => {
+    const pct = (input.value - input.min) / (input.max - input.min) * 100;
+    thumb.style.left = pct + '%';
+    thumb.textContent = fmt(Number(input.value));
+  };
+  input.oninput = () => { sync(); onInput(Number(input.value)); };
+  sync();
+}
+function showSettings(tab = 'main') {
+  if (tab === 'theme') tab = 'main';
   setTab = tab;
   document.querySelector('.set-wrap')?.remove();
   const wrap = document.createElement('div');
   wrap.className = 'set-wrap'; wrap.id = 'setWrap';
-  wrap.innerHTML = `<div class="set-card">
-    <div class="seg">
-      <button data-tab="theme" class="${tab === 'theme' ? 'on' : ''}">主题</button>
-      <button data-tab="layout" class="${tab === 'layout' ? 'on' : ''}">排版</button>
-      <button data-tab="font" class="${tab === 'font' ? 'on' : ''}">字体</button>
-    </div>
+  wrap.innerHTML = `<div class="set-panel">
+    ${tab !== 'main' ? `<div class="set-sub-head">
+      <button id="setBack" aria-label="返回">←</button>
+      <b>${{ font: '字体', layout: '排版', anim: '翻页方式', more: '更多设置' }[tab] || ''}</b>
+      <span></span></div>` : ''}
     <div class="set-body" id="setBody"></div>
   </div>`;
   document.body.appendChild(wrap);
   wrap.onclick = e => { if (e.target === wrap) wrap.remove(); };
-  wrap.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => showSettings(b.dataset.tab));
-  ({ theme: renderThemeTab, layout: renderLayoutTab, font: renderFontTab })[tab]();
+  const back = wrap.querySelector('#setBack');
+  if (back) back.onclick = () => showSettings('main');
+  ({ main: renderSetMain, layout: renderLayoutTab, font: renderFontTab,
+     anim: renderAnimTab, more: renderMoreTab })[tab]();
+}
+function renderSetMain() {
+  $('#setBody').innerHTML = `
+    ${bigSlider('sBright', '暗', '', 0.3, 1, 0.01, settings.brightness, Math.round(settings.brightness * 100))}
+    <div class="set-slider-row">
+      ${bigSlider('sFsMain', '小', '大', 15, 27, 0.2, settings.fs, settings.fs.toFixed(1))}
+      <button class="set-entry" id="goFont">字体 <span>›</span></button>
+    </div>
+    <div class="set-slider-row">
+      ${bigSlider('sLhMain', '紧', '松', 26, 46, 1, settings.lhPx, '间距')}
+      <button class="set-entry" id="goLayout">排版 <span>›</span></button>
+    </div>
+    <div class="set-theme-head">
+      <div><b>阅读主题</b><p>当前为${settings.night ? '夜间' : '白昼'}模式</p></div>
+    </div>
+    <div class="theme-cards">${READER_THEMES.map(t => `
+      <button class="theme-card ${settings.bg === t.bg ? 'on' : ''}" data-bg="${t.bg}"
+        style="background:${t.bg};color:${isDark(t.bg) ? '#ddd' : '#333'}">${t.name}
+        ${settings.bg === t.bg ? '<i>✓</i>' : ''}</button>`).join('')}
+    </div>
+    <div class="set-two">
+      <button class="set-big-entry" id="goAnim">${ANIM_NAMES[settings.pageAnim] || '经典仿真'} <span>›</span></button>
+      <button class="set-big-entry" id="goMore">更多设置 <span>›</span></button>
+    </div>`;
+  bindBigSlider('sBright', v => Math.round(v * 100), v => {
+    settings.brightness = v; persistSettings(); applyBrightness();
+  });
+  bindBigSlider('sFsMain', v => v.toFixed(1), v => {
+    settings.fs = v; settings.original = false; applySoon();
+  });
+  bindBigSlider('sLhMain', () => '间距', v => {
+    settings.lhPx = v; settings.original = false; applySoon();
+  });
+  $('#goFont').onclick = () => showSettings('font');
+  $('#goLayout').onclick = () => showSettings('layout');
+  $('#goAnim').onclick = () => showSettings('anim');
+  $('#goMore').onclick = () => showSettings('more');
+  document.querySelectorAll('.theme-card').forEach(b => b.onclick = async () => {
+    settings.bg = b.dataset.bg;
+    settings.night = isDark(settings.bg);
+    if (!settings.night) settings.prevBg = settings.bg;
+    await applySettings(true);
+    renderSetMain();
+  });
+}
+function renderAnimTab() {
+  $('#setBody').innerHTML = `
+    <div class="set-row"><span class="lab">模式</span>
+      <button class="chip ${settings.mode === 'paginated' ? 'on' : ''}" data-mode="paginated">分页</button>
+      <button class="chip ${settings.mode === 'scroll' ? 'on' : ''}" data-mode="scroll">滚动</button></div>
+    ${Object.entries(ANIM_NAMES).map(([k, n]) => `
+      <button class="set-list-item ${settings.pageAnim === k ? 'on' : ''}" data-anim="${k}">${n}
+        ${settings.pageAnim === k ? '<span>✓</span>' : ''}</button>`).join('')}`;
+  document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
+    settings.mode = b.dataset.mode;
+    document.querySelectorAll('[data-mode]').forEach(x => x.classList.toggle('on', x === b));
+    applySettings(true);
+  });
+  document.querySelectorAll('[data-anim]').forEach(b => b.onclick = () => {
+    settings.pageAnim = b.dataset.anim;
+    persistSettings();
+    reader?.setPageAnim(settings.pageAnim);
+    renderAnimTab();
+  });
+}
+function renderMoreTab() {
+  $('#setBody').innerHTML = `
+    <div class="set-row"><span class="lab" style="width:auto">夜间模式</span>
+      <button class="switch ${settings.night ? 'on' : ''}" id="sNight" aria-label="夜间模式"></button></div>
+    <div class="set-row"><span class="lab" style="width:auto">自动翻页</span>
+      <button class="switch ${settings.autoPage ? 'on' : ''}" id="sAuto" aria-label="自动翻页"></button></div>
+    ${sliderRow('sAutoSec', '间隔', 5, 60, 1, settings.autoSec, v => v + '秒')}
+    <div class="set-row"><span class="lab" style="width:auto">音量键翻页</span>
+      <button class="switch ${settings.volumeKeys ? 'on' : ''}" id="sVolume" aria-label="音量键翻页"></button></div>
+    <div class="set-row"><span class="lab" style="width:auto">屏幕常亮</span>
+      <button class="switch ${settings.keepAwake ? 'on' : ''}" id="sAwake" aria-label="屏幕常亮"></button></div>`;
+  $('#sNight').onclick = async () => { await toggleNight(); renderMoreTab(); };
+  $('#sAuto').onclick = () => {
+    settings.autoPage = !settings.autoPage;
+    $('#sAuto').classList.toggle('on', settings.autoPage);
+    persistSettings(); scheduleAuto();
+    toast(settings.autoPage ? `自动翻页已开（${settings.autoSec}秒）` : '自动翻页已关');
+  };
+  $('#sAutoSec').oninput = e => {
+    settings.autoSec = Number(e.target.value);
+    $('#sAutoSecVal').textContent = settings.autoSec + '秒';
+    persistSettings(); scheduleAuto();
+  };
+  $('#sVolume').onclick = () => {
+    settings.volumeKeys = !settings.volumeKeys;
+    $('#sVolume').classList.toggle('on', settings.volumeKeys);
+    persistSettings(); syncVolumeKeys();
+  };
+  $('#sAwake').onclick = async () => {
+    const want = !settings.keepAwake;
+    const okAwake = await applyKeepAwake(want);
+    settings.keepAwake = want && okAwake;
+    $('#sAwake').classList.toggle('on', settings.keepAwake);
+    persistSettings();
+  };
 }
 
 async function applySettings(rerender = true) {
@@ -783,94 +1071,6 @@ function applySoon() {
   persistSettings();
   clearTimeout(applyTimer);
   applyTimer = setTimeout(() => applySettings(true), 320);
-}
-
-function renderThemeTab() {
-  $('#setBody').innerHTML = `
-    <div class="bg-dots">${THEMES.map(t =>
-      `<button class="bg-dot ${settings.bg === t.bg ? 'on' : ''}" data-bg="${t.bg}"
-        style="background:${t.bg}" aria-label="${t.name}"></button>`).join('')}</div>
-    <div class="theme-name" id="themeName">${THEMES.find(t => t.bg === settings.bg)?.name || ''}</div>
-    <div class="set-row"><span class="lab">模式</span>
-      <button class="chip ${settings.mode === 'paginated' ? 'on' : ''}" data-mode="paginated">分页</button>
-      <button class="chip ${settings.mode === 'scroll' ? 'on' : ''}" data-mode="scroll">滚动</button></div>
-    <div class="set-row"><span class="lab">翻页</span>
-      <div class="chip-row">
-      <button class="chip ${settings.pageAnim === 'simulation' ? 'on' : ''}" data-anim="simulation">仿真</button>
-      <button class="chip ${settings.pageAnim === 'slide' ? 'on' : ''}" data-anim="slide">滑动</button>
-      <button class="chip ${settings.pageAnim === 'cover' ? 'on' : ''}" data-anim="cover">覆盖</button>
-      <button class="chip ${settings.pageAnim === 'none' ? 'on' : ''}" data-anim="none">无动画</button>
-      </div></div>
-    ${sliderRow('sBright', '亮度', 0.3, 1, 0.05, settings.brightness, v => Math.round(v * 100) + '%')}
-    <div class="set-row"><span class="lab" style="width:auto">夜间模式</span>
-      <button class="switch ${settings.night ? 'on' : ''}" id="sNight" aria-label="夜间模式"></button></div>
-    <div class="set-row"><span class="lab" style="width:auto">自动翻页</span>
-      <button class="switch ${settings.autoPage ? 'on' : ''}" id="sAuto" aria-label="自动翻页"></button></div>
-    ${sliderRow('sAutoSec', '间隔', 5, 60, 1, settings.autoSec, v => v + '秒')}
-    <div class="set-row"><span class="lab" style="width:auto">音量键翻页</span>
-      <button class="switch ${settings.volumeKeys ? 'on' : ''}" id="sVolume" aria-label="音量键翻页"></button></div>
-    <div class="set-row"><span class="lab" style="width:auto">屏幕常亮</span>
-      <button class="switch ${settings.keepAwake ? 'on' : ''}" id="sAwake" aria-label="屏幕常亮"></button></div>`;
-  document.querySelectorAll('.bg-dot').forEach(b => b.onclick = () => {
-    settings.bg = b.dataset.bg;
-    settings.night = isDark(settings.bg); // 背景与夜间模式同一状态，不重复入口
-    if (!settings.night) settings.prevBg = settings.bg;
-    document.querySelector('#sNight')?.classList.toggle('on', settings.night);
-    document.querySelectorAll('.bg-dot').forEach(x => x.classList.toggle('on', x === b));
-    $('#themeName').textContent = THEMES.find(t => t.bg === settings.bg)?.name || '';
-    applySettings(true); // 正文颜色随深浅背景切换，需要重渲染
-  });
-  document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
-    settings.mode = b.dataset.mode;
-    document.querySelectorAll('[data-mode]').forEach(x => x.classList.toggle('on', x === b));
-    applySettings(true);
-  });
-  document.querySelectorAll('[data-anim]').forEach(b => b.onclick = () => {
-    settings.pageAnim = b.dataset.anim;
-    document.querySelectorAll('[data-anim]').forEach(x => x.classList.toggle('on', x === b));
-    persistSettings();
-    reader?.setPageAnim(settings.pageAnim); // 只换翻页方式，不重排版不丢页
-  });
-  $('#sBright').oninput = e => {
-    settings.brightness = Number(e.target.value);
-    $('#sBrightVal').textContent = Math.round(settings.brightness * 100) + '%';
-    persistSettings(); applyBrightness();
-  };
-  $('#sNight').onclick = async () => {
-    settings.night = !settings.night;
-    if (settings.night) {
-      if (!isDark(settings.bg)) settings.prevBg = settings.bg;
-      settings.bg = '#2b2b2b';
-    } else {
-      settings.bg = settings.prevBg && !isDark(settings.prevBg) ? settings.prevBg : '#ececea';
-    }
-    await applySettings(true);
-    showSettings('theme');
-  };
-  $('#sAuto').onclick = () => {
-    settings.autoPage = !settings.autoPage;
-    $('#sAuto').classList.toggle('on', settings.autoPage);
-    persistSettings(); scheduleAuto();
-    toast(settings.autoPage ? `自动翻页已开（${settings.autoSec}秒）` : '自动翻页已关');
-  };
-  $('#sAutoSec').oninput = e => {
-    settings.autoSec = Number(e.target.value);
-    $('#sAutoSecVal').textContent = settings.autoSec + '秒';
-    persistSettings(); scheduleAuto();
-  };
-  $('#sVolume').onclick = () => {
-    settings.volumeKeys = !settings.volumeKeys;
-    $('#sVolume').classList.toggle('on', settings.volumeKeys);
-    persistSettings();
-    syncVolumeKeys();
-  };
-  $('#sAwake').onclick = async () => {
-    const want = !settings.keepAwake;
-    const okAwake = await applyKeepAwake(want);
-    settings.keepAwake = want && okAwake;
-    $('#sAwake').classList.toggle('on', settings.keepAwake);
-    persistSettings();
-  };
 }
 
 function sliderRow(id, label, min, max, step, value, fmt) {
@@ -975,30 +1175,14 @@ function renderFontTab() {
 
 /* ---------- TXT / PDF 阅读（复用云端书库实现思路） ---------- */
 function readerShell(title) {
-  $('#app').innerHTML = `
-  <div class="reader${isDark(settings.bg) ? ' on-dark' : ''}" id="reader" style="--reader-bg:${settings.bg}">
-    <div class="reader-bar">
-      <button class="back" id="rBack">‹ 返回</button>
-      <span class="rt">${esc(title)}</span><span class="rch" id="rChapter"></span>
-    </div>
-    <div class="reader-body" id="rBody"><div class="boot">正在打开…</div></div>
-    <div class="reader-header hide" id="rHeader"></div>
-    <div class="reader-status"><span id="rClock"></span><span id="rPage"></span></div>
-    <div class="reader-foot">
-      <div class="stats-row" id="rStats"></div>
-      <div class="progress-row"><span id="rPct">0%</span>
-        <input type="range" id="rSeek" min="0" max="1000" value="0"><span id="rSeekCh"></span></div>
-      <div class="menu-actions">
-        <button id="rToc"><span class="mi">☰</span>目录</button>
-        <button id="rPrev"><span class="mi">‹</span>上一章</button>
-        <button id="rNext"><span class="mi">›</span>下一章</button>
-        <button id="rSet"><span class="mi">Aa</span>设置</button>
-      </div>
-    </div>
-  </div>`;
-  updateClock();
-  clockTimer = setInterval(updateClock, 20000);
-  $('#rBack').onclick = async () => { await saveProgress(); showShelf(); };
+  $('#app').innerHTML = readerChromeHtml();
+  bindReaderChrome({
+    onSeek: f => { if (textReader) gotoTextChapter(Math.floor(f * textReader.chapters.length)); },
+    onPrevCh: () => gotoTextChapter(textReader.chapter - 1),
+    onNextCh: () => gotoTextChapter(textReader.chapter + 1),
+    onBookmark: () => addTextBookmark(),
+    onSearch: showTextSearch,
+  });
   $('#rBody').addEventListener('click', e => {
     if (e.target.closest('a,button') || window.getSelection()?.toString()) return;
     const r = $('#rBody').getBoundingClientRect();
@@ -1027,14 +1211,11 @@ function updateTextChrome() {
   const t = textReader; if (!t) return;
   const ch = t.chapters[t.chapter];
   const frac = textFraction();
-  $('#rChapter').textContent = ch?.title || '';
-  $('#rSeekCh').textContent = ch?.title || '';
   $('#rHeader').textContent = t.format === 'txt' ? (ch?.title || '') : '';
   $('#reader').classList.toggle('hide-header', t.format !== 'txt' || !ch?.title);
   $('#rPage').textContent = t.format === 'pdf' ? `${t.chapter + 1} / ${t.chapters.length}` : `${Math.round(frac * 100)}%`;
   if (document.activeElement !== $('#rSeek')) {
     $('#rSeek').value = Math.round(frac * 1000);
-    $('#rPct').textContent = Math.round(frac * 100) + '%';
   }
   loc = { section: t.chapter, page: 0, pageCount: 1, within: frac, fraction: frac,
     chapterTitle: ch?.title || '', tocIndex: t.chapter, fullbleed: false, fixed: t.format === 'pdf' };
@@ -1088,54 +1269,54 @@ async function renderPdfPage() {
   await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
   $('#rBody').scrollTop = 0;
 }
-function showTextToc() {
-  const t = textReader; if (!t) return;
+function showTextSearch() {
+  if (!textReader || textReader.format !== 'txt') { toast('PDF 暂不支持全文搜索'); return; }
   toggleMenu(false);
-  document.querySelector('.toc')?.remove();
-  document.body.insertAdjacentHTML('beforeend', `<div class="toc" id="toc"><div class="toc-panel">
-    <div class="seg drawer-seg">
-      <button data-dtab="toc" class="on">目录</button>
-      <button data-dtab="bookmark">书签</button>
-    </div>
-    <div class="drawer-body" id="textDrawerBody"></div></div></div>`);
-  const draw = tab => {
-    const body = $('#textDrawerBody');
-    document.querySelectorAll('[data-dtab]').forEach(b => b.classList.toggle('on', b.dataset.dtab === tab));
-    if (tab === 'toc') {
-      body.innerHTML = t.chapters.map((c, i) =>
-        `<a href="#" data-i="${i}" class="${i === t.chapter ? 'on' : ''}">${esc(c.title)}</a>`).join('');
-      body.querySelector('a.on')?.scrollIntoView({ block: 'center' });
-    } else {
-      body.innerHTML = `<button class="drawer-add" id="bmAdd">＋ 添加书签（当前位置）</button>` +
-        (bookData.bookmarks.length ? [...bookData.bookmarks].reverse().map(b => `
-          <div class="drawer-item" data-bm="${b.id}"><div class="di-main">
-            <div class="di-title">${esc(b.chapterTitle || '书签')}</div>
-            <div class="di-sub">${esc(b.excerpt || '')}</div></div>
-            <button class="di-del" data-bm-del="${b.id}">✕</button></div>`).join('')
-          : '<div class="drawer-empty">还没有书签，下拉也能添加</div>');
-      $('#bmAdd').onclick = e => { e.stopPropagation(); addTextBookmark(); draw('bookmark'); };
+  document.querySelector('.search-wrap')?.remove();
+  const wrap = document.createElement('div');
+  wrap.className = 'search-wrap';
+  wrap.innerHTML = `<div class="search-sheet">
+    <div class="search-bar"><input id="searchInput" placeholder="搜全书…" enterkeyhint="search">
+      <button class="chip on" id="searchGo">搜索</button>
+      <button class="icon-btn" id="searchClose">✕</button></div>
+    <div class="search-status" id="searchStatus">输入关键词搜全书，点结果跳转</div>
+    <div class="search-results" id="searchResults"></div></div>`;
+  document.body.appendChild(wrap);
+  const input = $('#searchInput');
+  const run = () => {
+    const q = input.value.trim();
+    if (!q) return;
+    const text = textReader.rawText || '';
+    const hits = [];
+    let i = text.indexOf(q);
+    while (i >= 0 && hits.length < 100) {
+      // 定位所在章：按章节标题在原文中的顺序近似（章数与标题匹配）
+      hits.push(i);
+      i = text.indexOf(q, i + q.length);
     }
+    $('#searchStatus').textContent = hits.length ? `找到 ${hits.length} 处${hits.length >= 100 ? '（只显示前 100 处）' : ''}` : '没找到';
+    $('#searchResults').innerHTML = hits.map(pos => {
+      const ctxText = text.slice(Math.max(0, pos - 24), pos + q.length + 36).replace(/\s+/g, ' ');
+      return `<button class="search-item" data-pos="${pos}"><span class="si-ctx">${esc(ctxText)}</span></button>`;
+    }).join('');
+    document.querySelectorAll('[data-pos]').forEach(b => b.onclick = async () => {
+      const pos = Number(b.dataset.pos);
+      // 按字数比例估所在章
+      const ch = Math.min(textReader.chapters.length - 1,
+        Math.floor(pos / Math.max(1, text.length) * textReader.chapters.length));
+      wrap.remove();
+      await gotoTextChapter(ch);
+    });
   };
-  draw('toc');
-  $('#toc').onclick = e => {
-    const tab = e.target.closest('[data-dtab]');
-    if (tab) { draw(tab.dataset.dtab); return; }
-    const del = e.target.closest('[data-bm-del]');
-    if (del) { bookData.bookmarks = bookData.bookmarks.filter(b => b.id !== del.dataset.bmDel); saveBookData(); draw('bookmark'); return; }
-    const a = e.target.closest('a[data-i]');
-    if (a) { e.preventDefault(); gotoTextChapter(Number(a.dataset.i)); $('#toc').remove(); return; }
-    const bm = e.target.closest('[data-bm]');
-    if (bm) {
-      const b = bookData.bookmarks.find(x => x.id === bm.dataset.bm);
-      $('#toc').remove();
-      if (b) gotoTextChapter(b.section);
-      return;
-    }
-    if (e.target === $('#toc')) $('#toc').remove();
-  };
+  $('#searchGo').onclick = run;
+  input.onkeydown = e => { if (e.key === 'Enter') run(); };
+  $('#searchClose').onclick = () => wrap.remove();
+  wrap.onclick = e => { if (e.target === wrap) wrap.remove(); };
+  setTimeout(() => input.focus(), 60);
 }
-async function openTextBook(buffer, book, format) {
-  currentBook = { id: book.id, title: book.title, format };
+async function openTextBook(buffer, book, format, targetSection = null) {
+  currentBook = { id: book.id, title: book.title, format, author: book.author, description: book.description,
+    category: book.top === '待确认' ? '待确认' : `${book.top} / ${book.sub}`, size: book._fileSize, coverUrl: book._coverUrl };
   bookTitle = book.title;
   readerShell(book.title);
   await enterReaderImmersive();
@@ -1158,7 +1339,7 @@ async function openTextBook(buffer, book, format) {
       }
       push(lastTitle, text.slice(last));
       if (!chapters.length) push(book.title, text);
-      textReader = { format, chapter: saved?.chapter || 0, totalChars: text.length,
+      textReader = { format, chapter: targetSection ?? saved?.chapter ?? 0, totalChars: text.length, rawText: text,
         chapters: chapters.flatMap(c => {
           if (c.html.length < 60000) return [c];
           const paras = c.html.split('</p>'); const out = [];
@@ -1170,7 +1351,7 @@ async function openTextBook(buffer, book, format) {
       const pdfjs = await import('./vendor/pdf.min.mjs');
       pdfjs.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', location.href).href;
       const doc = await pdfjs.getDocument({ data: buffer }).promise;
-      textReader = { format, chapter: saved?.chapter || 0, pdfDoc: doc,
+      textReader = { format, chapter: targetSection ?? saved?.chapter ?? 0, pdfDoc: doc,
         chapters: Array.from({ length: doc.numPages }, (_, i) => ({ title: `第 ${i + 1} 页` })) };
     }
   } catch (e) {
@@ -1181,21 +1362,12 @@ async function openTextBook(buffer, book, format) {
   applyBrightness();
   if (settings.keepAwake) applyKeepAwake(true);
   startStats(); updateStatsRow();
-  $('#rToc').onclick = showTextToc;
-  $('#rPrev').onclick = () => gotoTextChapter(textReader.chapter - 1);
-  $('#rNext').onclick = () => gotoTextChapter(textReader.chapter + 1);
-  $('#rPrev').textContent = format === 'pdf' ? '‹ 上一页' : '‹ 上一章';
-  $('#rNext').textContent = format === 'pdf' ? '› 下一页' : '› 下一章';
-  $('#rSet').onclick = () => showSettings('theme');
-  const seek = $('#rSeek');
-  seek.oninput = () => { $('#rPct').textContent = Math.round(seek.value / 10) + '%'; };
-  seek.onchange = () => gotoTextChapter(Math.floor(seek.value / 1000 * textReader.chapters.length));
   $('#rBody').onscroll = () => {
     updateTextChrome();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveTextProgress, 900);
   };
-  await gotoTextChapter(textReader.chapter, saved?.scroll || 0);
+  await gotoTextChapter(textReader.chapter, targetSection == null ? (saved?.scroll || 0) : 0);
 }
 
 /* ---------- 启动：书架为家；?open=private 为本地样本直开（自动化回归用） ---------- */
@@ -1220,14 +1392,17 @@ shelf = createShelf({
     Object.assign(settings, FONT_PRESETS.default);
     persistSettings();
   },
-  async openReader(book, meta, blob) {
+  async openReader(book, meta, blob, targetSection = null) {
     const buffer = await blob.arrayBuffer();
-    if (meta.format === 'epub') openBook(buffer, book.title, { bookId: book.id, format: 'epub' });
-    else openTextBook(buffer, book, meta.format);
+    if (meta.format === 'epub') openBook(buffer, book.title, { bookId: book.id, format: 'epub', targetSection,
+      bookInfo: { author: book.author, description: book.description,
+        category: book.top === '待确认' ? '待确认' : `${book.top} / ${book.sub}`,
+        size: meta.size, coverUrl: book._coverUrl } });
+    else openTextBook(buffer, book, meta.format, targetSection);
   },
 });
 (async () => {
-  if (isNative()) nativeImmersive(false); // 主页不沉浸，进阅读页才开
+  if (isNative()) { nativeImmersive(false); onBackButton(() => handleBack()); } // 主页不沉浸，进阅读页才开
   // 本机保存的自备字体优先（天真体）；没有则用原型直供地址
   let hasSavedFont = false;
   try {
@@ -1263,5 +1438,5 @@ window.__jingpai = {
   get bookData() { return bookData; }, get tts() { return tts; },
   showToc, showSearch, addBookmark, toggleTtsPanel, startTts, stopTts, scheduleAuto,
   get shelf() { return shelf; }, get currentBook() { return currentBook; },
-  get textReader() { return textReader; }, showShelf,
+  get textReader() { return textReader; }, showShelf, handleBack,
 };

@@ -176,22 +176,25 @@ const detail = await page.evaluate(() => document.querySelector('#shelfScroll').
 console.log('详情', detail);
 ok(detail.includes('EPUB') && detail.includes('TXT') && detail.includes('继续阅读') || detail.includes('开始阅读'), '详情多格式+阅读入口');
 await page.screenshot({ path: shot('13-detail') });
+await page.evaluate(() => document.querySelector('[data-tab="info"]').click());
+await sleep(300);
 await page.evaluate(() => document.querySelector('[data-read-format="txt"]')?.click());
-await page.click('#detailRead');
+await sleep(600);
+await page.evaluate(() => document.querySelector('#detailRead').click());
 await page.waitForFunction(() => window.__jingpai.textReader?.chapters.length >= 2, { timeout: 20000 });
 await sleep(600);
 await page.evaluate(() => window.__jingpai.toggleMenu(true));
 await sleep(400);
-await page.click('#rNext');
+await page.click('#rNextCh');
 await sleep(600);
 const txt = await page.evaluate(() => document.querySelector('#rBody').innerText.replace(/\s+/g, ' ').slice(0, 120));
 ok(txt.includes('斗之力'), 'TXT 章节识别打开阅读', txt);
 await page.evaluate(() => window.__jingpai.toggleMenu(true));
 await sleep(400);
-await page.click('#rBack');
+await page.evaluate(() => document.querySelector('#rBack').click());
 await sleep(900);
-const cont = await page.evaluate(() => document.querySelector('#shelfScroll').innerText.replace(/\s+/g, ' ').slice(0, 200));
-ok(cont.includes('继续阅读') && cont.includes('斗破苍穹'), '返回书架继续阅读更新', cont.slice(0, 100));
+const cont = await page.evaluate(() => document.body.innerText.replace(/\s+/g, ' ').slice(0, 300));
+ok(cont.includes('继续阅读') && cont.includes('斗破苍穹'), '阅读返回进来处详情', cont.slice(0, 100));
 
 /* 样本 EPUB 阅读 + 下拉书签 */
 await page.evaluate(() => document.querySelector('[data-nav="shelf"]')?.click());
@@ -225,7 +228,7 @@ const after = await page.evaluate(() => window.__jingpai.bookData.bookmarks.leng
 ok(after === before + 1, '下拉添加书签', `${before} -> ${after}`);
 await page.evaluate(() => window.__jingpai.toggleMenu(true));
 await sleep(400);
-await page.click('#rBack');
+await page.evaluate(() => document.querySelector('#rBack').click());
 await sleep(1200);
 await page.screenshot({ path: shot('13-home') });
 
@@ -241,7 +244,7 @@ await page.waitForFunction(() => document.querySelector('#rBody canvas.pdf-page'
 ok(true, 'PDF 逐页渲染打开');
 await page.evaluate(() => window.__jingpai.toggleMenu(true));
 await sleep(400);
-await page.click('#rBack');
+await page.evaluate(() => document.querySelector('#rBack').click());
 await sleep(800);
 
 /* GBK TXT */
@@ -255,13 +258,13 @@ await page.click('#detailRead');
 await page.waitForFunction(() => window.__jingpai.textReader?.chapters.length >= 2, { timeout: 20000 });
 await page.evaluate(() => window.__jingpai.toggleMenu(true));
 await sleep(400);
-await page.click('#rNext');
+await page.click('#rNextCh');
 await sleep(500);
 const gbk = await page.evaluate(() => document.querySelector('#rBody').innerText.replace(/\s+/g, ' ').slice(0, 120));
 ok(gbk.includes('GBK编码的正文'), 'GBK TXT 兜底解码', gbk);
 await page.evaluate(() => window.__jingpai.toggleMenu(true));
 await sleep(400);
-await page.click('#rBack');
+await page.evaluate(() => document.querySelector('#rBack').click());
 await sleep(800);
 
 /* 刷新持久化 */

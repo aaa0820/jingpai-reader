@@ -334,6 +334,16 @@ public class JingpaiNativePlugin extends Plugin {
         call.resolve();
     }
 
+    void onBackButton() {
+        notifyListeners("backButton", new JSObject());
+    }
+
+    @PluginMethod
+    public void exitApp(PluginCall call) {
+        call.resolve();
+        getActivity().runOnUiThread(() -> getActivity().finish());
+    }
+
     void onVolumeKey(int direction) {
         JSObject e = new JSObject();
         e.put("direction", direction);

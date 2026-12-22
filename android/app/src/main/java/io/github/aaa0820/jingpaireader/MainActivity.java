@@ -3,6 +3,8 @@ package io.github.aaa0820.jingpaireader;
 import android.os.Bundle;
 import android.view.KeyEvent;
 
+import androidx.activity.OnBackPressedCallback;
+
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
@@ -10,7 +12,19 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(JingpaiNativePlugin.class);
         super.onCreate(savedInstanceState);
+        // 系统返回键/手势返回统一交给前端（关弹窗/回进来处/首页双击退出）
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (JingpaiNativePlugin.instance != null) {
+                    JingpaiNativePlugin.instance.onBackButton();
+                } else {
+                    finish();
+                }
+            }
+        });
     }
+
 
     // 音量键翻页：前端开关开着且在阅读页时才拦截（JS 同步 enabled 状态），
     // 其余时候音量键照常调音量。

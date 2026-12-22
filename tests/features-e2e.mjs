@@ -80,8 +80,8 @@ async function selectText(page, needle) {
     /* 统计行 + 菜单 */
     await page.evaluate(() => window.__jingpai.toggleMenu(true));
     await sleep(600);
-    const stats = await page.$eval('#rStats', el => el.textContent);
-    ok(/已读 \d+%/.test(stats) && /累计/.test(stats) && /今日/.test(stats), '阅读统计行', stats);
+    const stats = await page.$eval('.r-stats4', el => el.textContent);
+    ok(/阅读时长/.test(stats) && /阅读进度/.test(stats) && /阅读速度/.test(stats) && /笔记/.test(stats), '底栏四栏统计', stats);
     await page.screenshot({ path: shot('11-menu-stats') });
 
     /* 全文搜索 */
@@ -113,7 +113,7 @@ async function selectText(page, needle) {
     await sleep(400);
     await page.click('#rToc');
     await sleep(500);
-    await page.evaluate(() => document.querySelector('[data-dtab="bookmark"]').click());
+    await page.evaluate(() => document.querySelector('[data-dtab="notes"]').click());
     await sleep(400);
     await page.click('#bmAdd');
     await sleep(500);
@@ -279,9 +279,9 @@ async function selectText(page, needle) {
     await page.evaluate(() => document.querySelector('.tts-panel')?.remove());
 
     /* 设置：亮度/夜间/常亮/自动/音量键 */
-    await page.evaluate(() => window.__jingpai.showSettings('theme'));
+    await page.evaluate(() => window.__jingpai.showSettings('main'));
     await sleep(600);
-    await page.evaluate(() => { document.querySelector('.set-card').scrollTop = 9999; });
+    await page.evaluate(() => { document.querySelector('.set-panel').scrollTop = 9999; });
     await sleep(300);
     await page.screenshot({ path: shot('11-settings-more') });
     await page.evaluate(() => {
@@ -295,6 +295,8 @@ async function selectText(page, needle) {
       const el = document.querySelector('#sBright');
       el.value = '1'; el.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    await page.evaluate(() => document.querySelector('#goMore').click());
+    await sleep(400);
     // 常亮：成功或明确失败提示都算真处理
     await page.evaluate(() => document.querySelector('#sAwake').click());
     await sleep(700);
@@ -315,7 +317,7 @@ async function selectText(page, needle) {
     await page.evaluate(() => { document.querySelector('.set-wrap')?.remove(); window.__jingpai.toggleMenu(false); });
     await sleep(500);
     await page.screenshot({ path: shot('11-night') });
-    await page.evaluate(() => window.__jingpai.showSettings('theme'));
+    await page.evaluate(() => window.__jingpai.showSettings('more'));
     await sleep(500);
     await page.evaluate(() => document.querySelector('#sNight').click());
     await sleep(1800);
@@ -329,7 +331,7 @@ async function selectText(page, needle) {
     await page.evaluate(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'VolumeDown', bubbles: true })));
     await page.waitForFunction(p => window.__jingpai.loc.page === p + 1, { timeout: 15000 }, pageBefore);
     ok(true, '音量键下翻页（模拟按键）', `${pageBefore} -> ${pageBefore + 1}`);
-    await page.evaluate(() => window.__jingpai.showSettings('theme'));
+    await page.evaluate(() => window.__jingpai.showSettings('more'));
     await sleep(500);
     await page.evaluate(() => document.querySelector('#sVolume').click());
     await sleep(300);
@@ -341,7 +343,7 @@ async function selectText(page, needle) {
     await page.evaluate(() => { window.__jingpai.settings.volumeKeys = true; });
 
     /* 自动翻页：菜单开暂停、关菜单推进 */
-    await page.evaluate(() => window.__jingpai.showSettings('theme'));
+    await page.evaluate(() => window.__jingpai.showSettings('more'));
     await sleep(500);
     await page.evaluate(() => document.querySelector('#sAuto').click());
     await sleep(300);
@@ -368,7 +370,7 @@ async function selectText(page, needle) {
     await gotoCh1(page);
     await page.evaluate(() => window.__jingpai.showSettings('layout'));
     await sleep(600);
-    await page.evaluate(() => { document.querySelector('.set-card').scrollTop = 9999; });
+    await page.evaluate(() => { document.querySelector('.set-panel').scrollTop = 9999; });
     await sleep(300);
     await page.screenshot({ path: shot('11-settings-layout2') });
     await page.evaluate(() => document.querySelector('#sJustify').click());
