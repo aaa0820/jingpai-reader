@@ -1,0 +1,62 @@
+name: Build APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - name: Install deps + cap sync
+        run: |
+          npm ci
+          npx cap sync android
+      - name: Prepare signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::未设置 ANDROID_KEYSTORE_BASE64 secret，无法用固定密钥签名（覆盖安装会失败）"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > android/release.p12
+          {
+            echo "storeFile=../release.p12"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=${KEY_ALIAS:-jingpai-reader}"
+            echo "keyPassword=${KEY_PASSWORD:-$KEYSTORE_PASSWORD}"
+          } > android/keystore.properties
+      - name: Launch test (Robolectric) + build release APK
+        working-directory: android
+        run: ./gradlew testReleaseUnitTest assembleRelease --stacktrace
+      - name: Verify APK (dex refs / no sample-font / bridge)
+        run: |
+          set -euo pipefail
+          APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -1)
+          echo "APK=$APK"
+          python3 tests/android-launch/dexcheck.py "$APK"
+          if unzip -l "$APK" | grep -qiE '\.(epub|ttf|otf)$'; then echo "包内有样本/字体文件"; exit 1; fi
+          unzip -l "$APK" | grep -q "native-bridge.js" || { echo "缺 native-bridge.js"; exit 1; }
+          VERSION=$(grep -oP 'versionName "\K[^"]+' android/app/build.gradle)
+          cp "$APK" "jingpai-reader-v${VERSION}.apk"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          ls -la "jingpai-reader-v${VERSION}.apk"
+      - name: Publish latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest "jingpai-reader-v${VERSION}.apk" \
+            --title "精排阅读 v${VERSION}" --notes "安卓 arm64，覆盖安装别卸载。"
