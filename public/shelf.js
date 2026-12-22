@@ -236,8 +236,7 @@ export function createShelf(ctx) {
     <div class="book-card" data-book="${b.id}" role="button" tabindex="0">
       ${coverHtml(b)}
       <span class="bc-title">${esc(b.title)}</span>
-      <span class="bc-foot"><span class="bc-progress">${progressText(b)}</span>
-        <button class="bc-more" data-more="${b.id}" aria-label="更多">${DOTS}</button></span>
+      <span class="bc-foot"><span class="bc-progress">${progressText(b)}</span></span>
     </div>`;
   const bookRow = b => `
     <div class="book-row" data-book="${b.id}" role="button" tabindex="0">
@@ -246,7 +245,6 @@ export function createShelf(ctx) {
       <span class="bc-sub">${esc(b.author || '佚名')} · ${esc(catLabel(b))} · ${filesOf(b.id).map(f => f.format.toUpperCase()).join('/')}</span>
       ${b.progress?.percent ? `<span class="br-bar"><i style="width:${Math.min(100, b.progress.percent)}%"></i></span>` : ''}</span>
       <span class="bc-progress">${progressText(b)}</span>
-      <button class="bc-more" data-more="${b.id}" aria-label="更多">${DOTS}</button>
     </div>`;
   const lastReadBook = () => books.filter(b => b.lastReadAt)
     .sort((a, b) => b.lastReadAt - a.lastReadAt)[0] || null;
@@ -331,14 +329,26 @@ export function createShelf(ctx) {
     await reload();
   }
   function bindBookEls(scope = root) {
-    scope.querySelectorAll('[data-book]').forEach(el => el.onclick = e => {
-      if (e.target.closest('[data-more]')) return;
-      show({ name: 'detail', id: el.dataset.book });
-    });
-    scope.querySelectorAll('[data-more]').forEach(btn => btn.onclick = e => {
-      e.stopPropagation();
-      const b = books.find(x => x.id === btn.dataset.more);
-      if (b) bookActionSheet(b);
+    scope.querySelectorAll('[data-book]').forEach(el => {
+      let timer = null, longPressed = false;
+      const cancel = () => { clearTimeout(timer); timer = null; };
+      el.addEventListener('pointerdown', () => {
+        longPressed = false;
+        cancel();
+        timer = setTimeout(() => {
+          longPressed = true;
+          const b = books.find(x => x.id === el.dataset.book);
+          if (b) bookActionSheet(b);
+        }, 500);
+      });
+      el.addEventListener('pointermove', cancel);
+      el.addEventListener('pointerup', cancel);
+      el.addEventListener('pointercancel', cancel);
+      el.addEventListener('contextmenu', e => e.preventDefault());
+      el.onclick = () => {
+        if (longPressed) { longPressed = false; return; }
+        show({ name: 'detail', id: el.dataset.book });
+      };
     });
   }
   function startImport(kind) {

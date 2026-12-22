@@ -427,10 +427,7 @@ input[type=range]{accent-color:#8a7f6a}
 .book-card .bc-title{margin-top:9px;font-size:15px;font-weight:600;color:#1d1f24}
 .bc-foot{display:flex;align-items:center;justify-content:space-between;margin-top:3px}
 .bc-progress{font-size:13px;color:#a3a7af}
-.bc-more{color:#a3a7af;padding:4px 2px;display:flex;align-items:center;justify-content:center}
-.bc-more svg{width:16px;height:16px;display:block}
 .book-row{cursor:pointer}
-.book-row .bc-more{flex:none}
 /* 悬浮继续阅读胶囊（底栏上方，毛玻璃高透） */
 .continue-capsule{position:absolute;left:16px;right:16px;z-index:5;
   bottom:calc(88px + env(safe-area-inset-bottom));

@@ -131,6 +131,18 @@ console.log('书架', JSON.stringify(shelfPage));
 ok(shelfPage.title.includes('全部') && shelfPage.search.includes('搜索 8 本书'), '书架全部标题+搜索胶囊', JSON.stringify(shelfPage));
 ok(shelfPage.cards === 8 && shelfPage.progress.every(t => t === '未读过'), '三列网格+未读过进度文案');
 await page.screenshot({ path: shot('13-shelf') });
+/* 长按封面出菜单（详情/改分类/删除），每本下面无…钮 */
+await page.evaluate(() => document.querySelector('.book-card')
+  .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerType: 'touch' })));
+await sleep(750);
+const longPress = await page.evaluate(() => ({
+  sheet: document.querySelector('.sheet-wrap')?.innerText.replace(/\s+/g, ' ') || '',
+  moreBtns: document.querySelectorAll('.bc-more').length,
+}));
+ok(longPress.moreBtns === 0 && longPress.sheet.includes('详情') && longPress.sheet.includes('删除'),
+  '长按封面出菜单、无…钮', longPress.sheet.slice(0, 60));
+await page.evaluate(() => document.querySelector('.sheet-item.cancel')?.click());
+await sleep(400);
 await page.click('#catDropdown');
 await sleep(500);
 await page.screenshot({ path: shot('13-category-dropdown') });
