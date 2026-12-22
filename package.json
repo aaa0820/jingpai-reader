@@ -1,0 +1,17 @@
+{
+  "name": "jingpai-reader",
+  "version": "1.0.0",
+  "private": true,
+  "description": "精排阅读：专用精排 EPUB 阅读器（本地版）",
+  "scripts": {
+    "sync": "cap sync android",
+    "build:apk": "cap sync android && cd android && ./gradlew assembleRelease"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/core": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0"
+  }
+}

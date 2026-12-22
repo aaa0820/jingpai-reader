@@ -1,0 +1,7 @@
+{
+  "appId": "io.github.aaa0820.jingpaireader",
+  "appName": "精排阅读",
+  "webDir": "public",
+  "server": { "androidScheme": "https" },
+  "android": { "allowMixedContent": false }
+}

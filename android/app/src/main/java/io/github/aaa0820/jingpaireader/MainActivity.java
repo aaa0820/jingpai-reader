@@ -1,0 +1,31 @@
+package io.github.aaa0820.jingpaireader;
+
+import android.os.Bundle;
+import android.view.KeyEvent;
+
+import com.getcapacitor.BridgeActivity;
+
+public class MainActivity extends BridgeActivity {
+    @Override
+    public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(JingpaiNativePlugin.class);
+        super.onCreate(savedInstanceState);
+    }
+
+    // 音量键翻页：前端开关开着且在阅读页时才拦截（JS 同步 enabled 状态），
+    // 其余时候音量键照常调音量。
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        int code = event.getKeyCode();
+        if (JingpaiNativePlugin.volumeKeysEnabled
+                && (code == KeyEvent.KEYCODE_VOLUME_UP || code == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN
+                    && JingpaiNativePlugin.instance != null) {
+                JingpaiNativePlugin.instance.onVolumeKey(
+                        code == KeyEvent.KEYCODE_VOLUME_DOWN ? 1 : -1);
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+}

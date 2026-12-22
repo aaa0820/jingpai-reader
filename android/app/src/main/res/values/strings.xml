@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">精排阅读</string>
+    <string name="title_activity_main">精排阅读</string>
+    <string name="package_name">io.github.aaa0820.jingpaireader</string>
+    <string name="custom_url_scheme">io.github.aaa0820.jingpaireader</string>
+</resources>

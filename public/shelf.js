@@ -1,0 +1,1245 @@
+// 书架 + 本地导入（网页原型）：文件存 IndexedDB，刷新后书架/进度/书签笔记都还在。
+// 分类体系与导入解析复用云端书库已实测逻辑（classify.js 同源副本；epub 读 OPF、
+// txt 解析文件名、pdf 用 PDF.js 取首页封面）。600 本量级：元数据与文件分仓，
+// 封面懒加载、列表分页渲染，导入逐本解析带进度、单本失败不中断整批。
+import { CATEGORIES, classifyBook, parseFilename, normKey, pinyinInitials } from './classify.js';
+import { isNative, pickBooks, nativeFileBlob, deleteNativeFile, cleanupOrphans, onImportProgress } from './native.js';
+import { fixFontBlob } from './font-fix.js';
+
+const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtSize = n => n > 1e9 ? (n / 1e9).toFixed(2) + ' GB' : n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : n > 1e3 ? (n / 1e3).toFixed(0) + ' KB' : (n || 0) + ' B';
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+const PAGE_SIZE = 48;
+
+/* ---------- IndexedDB ---------- */
+let dbPromise = null;
+function openDb() {
+  if (!dbPromise) dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open('jingpai-library', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      db.createObjectStore('books', { keyPath: 'id' });
+      db.createObjectStore('covers');                    // bookId -> Blob（懒加载）
+      db.createObjectStore('fileMeta', { keyPath: 'id' }); // 不含文件本体，列举不载入大文件
+      db.createObjectStore('fileData');                  // fileId -> Blob
+      db.createObjectStore('kv');                        // 自备字体等
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dbPromise;
+}
+async function idb(store, mode, fn) {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, mode);
+    const req = fn(tx.objectStore(store));
+    tx.oncomplete = () => resolve(req?.result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+const idbAll = store => idb(store, 'readonly', s => s.getAll());
+const idbGet = (store, key) => idb(store, 'readonly', s => s.get(key));
+const idbPut = (store, val, key) => idb(store, 'readwrite', s => key === undefined ? s.put(val) : s.put(val, key));
+const idbDel = (store, key) => idb(store, 'readwrite', s => s.delete(key));
+
+function pinyinOf(text) {
+  try {
+    if (window.pinyinPro?.pinyin) return window.pinyinPro.pinyin(text, { pattern: 'first', toneType: 'none' }).replace(/\s+/g, '');
+  } catch {}
+  return pinyinInitials(text);
+}
+
+/* ---------- 导入解析（复用云端书库逻辑） ---------- */
+async function unzipEntries(buf) {
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  let eocd = -1;
+  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 66000); i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('不是有效的 EPUB/ZIP');
+  const count = dv.getUint16(eocd + 10, true);
+  let off = dv.getUint32(eocd + 16, true);
+  const entries = new Map();
+  const dec = new TextDecoder();
+  for (let n = 0; n < count; n++) {
+    if (dv.getUint32(off, true) !== 0x02014b50) break;
+    const method = dv.getUint16(off + 10, true);
+    const compSize = dv.getUint32(off + 20, true);
+    const nameLen = dv.getUint16(off + 28, true);
+    const extraLen = dv.getUint16(off + 30, true);
+    const commentLen = dv.getUint16(off + 32, true);
+    const localOff = dv.getUint32(off + 42, true);
+    const name = dec.decode(u8.subarray(off + 46, off + 46 + nameLen));
+    entries.set(name, { method, compSize, localOff });
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  async function read(name) {
+    const e = entries.get(name);
+    if (!e) return null;
+    const nameLen = dv.getUint16(e.localOff + 26, true);
+    const extraLen = dv.getUint16(e.localOff + 28, true);
+    const start = e.localOff + 30 + nameLen + extraLen;
+    const comp = u8.subarray(start, start + e.compSize);
+    if (e.method === 0) return comp.slice().buffer;
+    const stream = new Blob([comp]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    return await new Response(stream).arrayBuffer();
+  }
+  return { entries, read };
+}
+const xmlText = (doc, tag) => doc.getElementsByTagName(tag)[0]?.textContent?.trim() || '';
+function resolvePath(base, href) {
+  href = decodeURIComponent(href.split('#')[0]);
+  const parts = (base ? base.split('/').slice(0, -1) : []).concat(href.split('/'));
+  const out = [];
+  for (const p of parts) { if (p === '..') out.pop(); else if (p && p !== '.') out.push(p); }
+  return out.join('/');
+}
+// 封面缩成小图再存，600 本封面不占大空间、列表加载快
+async function thumbBlob(blob, maxW = 400) {
+  try {
+    const bmp = await createImageBitmap(blob);
+    const scale = Math.min(1, maxW / bmp.width);
+    if (scale >= 1 && blob.size < 300_000) return blob;
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bmp.width * scale);
+    canvas.height = Math.round(bmp.height * scale);
+    canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+    return await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.82)) || blob;
+  } catch { return blob.size < 1_500_000 ? blob : null; }
+}
+async function parseEpub(file, buf) {
+  const zip = await unzipEntries(buf);
+  const dec = new TextDecoder();
+  const containerBuf = await zip.read('META-INF/container.xml');
+  if (!containerBuf) throw new Error('EPUB 里找不到 container.xml');
+  const opfPath = dec.decode(containerBuf).match(/full-path="([^"]+)"/)?.[1];
+  if (!opfPath) throw new Error('EPUB 里找不到 OPF');
+  const opfBuf = await zip.read(opfPath);
+  if (!opfBuf) throw new Error('EPUB 的 OPF 读不出来');
+  const opf = new DOMParser().parseFromString(dec.decode(opfBuf), 'application/xml');
+  const fromName = parseFilename(file.name);
+  const title = xmlText(opf, 'dc:title') || fromName.title;
+  const author = xmlText(opf, 'dc:creator') || fromName.author;
+  const description = xmlText(opf, 'dc:description').replace(/<[^>]+>/g, '');
+  const subjects = [...opf.getElementsByTagName('dc:subject')].map(e => e.textContent.trim()).filter(Boolean);
+  const manifest = {};
+  for (const item of opf.getElementsByTagName('item')) {
+    manifest[item.getAttribute('id')] = { href: item.getAttribute('href'), type: item.getAttribute('media-type'), props: item.getAttribute('properties') || '' };
+  }
+  let coverId = null;
+  for (const meta of opf.getElementsByTagName('meta')) if (meta.getAttribute('name') === 'cover') coverId = meta.getAttribute('content');
+  if (!coverId) coverId = Object.keys(manifest).find(id => manifest[id].props.includes('cover-image') || /cover/i.test(id) && manifest[id].type?.startsWith('image/'));
+  let coverBlob = null;
+  if (coverId && manifest[coverId]) {
+    const imgBuf = await zip.read(resolvePath(opfPath, manifest[coverId].href));
+    if (imgBuf) coverBlob = await thumbBlob(new Blob([imgBuf], { type: manifest[coverId].type || 'image/jpeg' }));
+  }
+  return { title, author, description, subjects, coverBlob };
+}
+let pdfjsPromise = null;
+function loadPdfjs() {
+  if (!pdfjsPromise) {
+    pdfjsPromise = import('./vendor/pdf.min.mjs').then(m => {
+      m.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.mjs', import.meta.url).href;
+      return m;
+    });
+  }
+  return pdfjsPromise;
+}
+async function parsePdf(file, buf) {
+  const fromName = parseFilename(file.name);
+  let title = fromName.title, author = fromName.author, coverBlob = null, pages = 0;
+  const pdfjs = await loadPdfjs();
+  const doc = await pdfjs.getDocument({ data: buf.slice(0) }).promise;
+  pages = doc.numPages;
+  const meta = await doc.getMetadata().catch(() => null);
+  if (meta?.info?.Title) title = meta.info.Title;
+  if (meta?.info?.Author) author = meta.info.Author;
+  const page = await doc.getPage(1);
+  const vp = page.getViewport({ scale: 0.6 });
+  const canvas = document.createElement('canvas');
+  canvas.width = vp.width; canvas.height = vp.height;
+  await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+  coverBlob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.82));
+  await doc.destroy().catch(() => {});
+  return { title, author, description: '', subjects: [], coverBlob, pages };
+}
+async function sha256Hex(buf) {
+  try {
+    const hash = await crypto.subtle.digest('SHA-256', buf);
+    return [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('');
+  } catch { return ''; }
+}
+
+/* ---------- 书架 ---------- */
+export function createShelf(ctx) {
+  // ctx: { root, toast, openReader(book, fileMeta, blob), settings, persistSettings,
+  //        setCustomFont(file, name), clearCustomFont(), fontName() }
+  const root = ctx.root;
+  let books = [];       // 元数据（不含封面/文件本体）
+  let fileMetas = [];
+  let view = { name: 'home' };
+  let importItems = [];
+  let importSummary = null;
+  let coverUrls = new Map();
+  let coverObserver = null;
+  const listState = { sort: 'recent', format: '', status: '', mode: localStorage.getItem('shelfViewMode') || 'grid', shown: PAGE_SIZE };
+  // 书架页分类筛选（顶部「全部⌄」下拉切换）
+  const shelfFilter = { top: '', sub: '' };
+  let heroIndex = 0;
+  const colorCache = new Map();
+
+  const filesOf = bookId => fileMetas.filter(f => f.bookId === bookId)
+    .sort((a, b) => ({ epub: 0, txt: 1, pdf: 2 }[a.format] - { epub: 0, txt: 1, pdf: 2 }[b.format]) || b.addedAt - a.addedAt);
+  const statusOf = b => {
+    const p = b.progress?.percent || 0;
+    return p >= 99 ? 'finished' : p > 0 || b.lastReadAt ? 'reading' : 'unread';
+  };
+  const catLabel = b => b.top === '待确认' ? '待确认' : `${b.top} / ${b.sub}`;
+
+  async function reload() {
+    [books, fileMetas] = await Promise.all([idbAll('books'), idbAll('fileMeta')]);
+  }
+  function observeCovers(scope) {
+    coverObserver?.disconnect();
+    coverObserver = new IntersectionObserver(entries => {
+      for (const en of entries) {
+        if (!en.isIntersecting) continue;
+        const img = en.target;
+        coverObserver.unobserve(img);
+        const id = img.dataset.cover;
+        if (coverUrls.has(id)) { img.src = coverUrls.get(id); img.classList.add('loaded'); continue; }
+        idbGet('covers', id).then(blob => {
+          if (!blob) return;
+          const url = URL.createObjectURL(blob);
+          coverUrls.set(id, url);
+          img.src = url; img.classList.add('loaded');
+        }).catch(() => {});
+      }
+    }, { rootMargin: '240px' });
+    scope.querySelectorAll('img[data-cover]').forEach(img => coverObserver.observe(img));
+  }
+  const coverHtml = (b, cls = '') => `<div class="cover ${cls}"><div class="ct">${esc(b.title)}</div>${
+    b.hasCover ? `<img data-cover="${b.id}" alt="" loading="lazy">` : ''}<i class="spine"></i></div>`;
+  // Reeden 式进度文案：未读过 / 0.26% / 已读完
+  const progressText = b => {
+    const p = b.progress?.percent || 0;
+    if (p >= 99) return '已读完';
+    if (p > 0) return (Math.round(p * 100) / 100).toFixed(2).replace(/\.?0+$/, '') + '%';
+    return b.lastReadAt ? '0%' : '未读过';
+  };
+  const bookCard = b => `
+    <div class="book-card" data-book="${b.id}" role="button" tabindex="0">
+      ${coverHtml(b)}
+      <span class="bc-title">${esc(b.title)}</span>
+      <span class="bc-foot"><span class="bc-progress">${progressText(b)}</span>
+        <button class="bc-more" data-more="${b.id}" aria-label="更多">···</button></span>
+    </div>`;
+  const bookRow = b => `
+    <div class="book-row" data-book="${b.id}" role="button" tabindex="0">
+      ${coverHtml(b, 'small')}
+      <span class="br-main"><span class="bc-title">${esc(b.title)}</span>
+      <span class="bc-sub">${esc(b.author || '佚名')} · ${esc(catLabel(b))} · ${filesOf(b.id).map(f => f.format.toUpperCase()).join('/')}</span>
+      ${b.progress?.percent ? `<span class="br-bar"><i style="width:${Math.min(100, b.progress.percent)}%"></i></span>` : ''}</span>
+      <span class="bc-progress">${progressText(b)}</span>
+      <button class="bc-more" data-more="${b.id}" aria-label="更多">···</button>
+    </div>`;
+  const lastReadBook = () => books.filter(b => b.lastReadAt)
+    .sort((a, b) => b.lastReadAt - a.lastReadAt)[0] || null;
+
+  // 封面主色（首页背景动态取色）：采样封面缩图，取饱和像素加权平均，缓存本机
+  async function coverColor(book) {
+    if (!book?.hasCover) return null;
+    if (colorCache.has(book.id)) return colorCache.get(book.id);
+    const saved = localStorage.getItem('jingpaiCoverColor:' + book.id);
+    if (saved) { colorCache.set(book.id, saved); return saved; }
+    try {
+      const blob = await idbGet('covers', book.id);
+      if (!blob) return null;
+      const bmp = await createImageBitmap(blob);
+      const c = document.createElement('canvas'); c.width = 24; c.height = 32;
+      const g = c.getContext('2d'); g.drawImage(bmp, 0, 0, 24, 32);
+      const d = g.getImageData(0, 0, 24, 32).data;
+      let r = 0, gg = 0, bb = 0, w = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        const [R, G, B] = [d[i], d[i + 1], d[i + 2]];
+        const mx = Math.max(R, G, B), mn = Math.min(R, G, B);
+        const weight = 0.25 + (mx - mn) / 255; // 饱和色权重高，灰白少掺
+        r += R * weight; gg += G * weight; bb += B * weight; w += weight;
+      }
+      const col = `rgb(${Math.round(r / w)},${Math.round(gg / w)},${Math.round(bb / w)})`;
+      colorCache.set(book.id, col);
+      localStorage.setItem('jingpaiCoverColor:' + book.id, col);
+      return col;
+    } catch { return null; }
+  }
+  // 底部弹出菜单（书架「…」/每本「…」/首页导入共用）
+  function openSheet(html, bind) {
+    closeSheet();
+    const wrap = document.createElement('div');
+    wrap.className = 'sheet-wrap';
+    wrap.innerHTML = `<div class="sheet">${html}</div>`;
+    wrap.addEventListener('click', e => { if (e.target === wrap) closeSheet(); });
+    (root.querySelector('.shelf') || root).appendChild(wrap);
+    bind?.(wrap);
+    return wrap;
+  }
+  function closeSheet() { root.querySelector('.sheet-wrap')?.remove(); }
+  function bookActionSheet(book) {
+    openSheet(`
+      <div class="sheet-title">${esc(book.title)}</div>
+      <button class="sheet-item" data-act="detail">详情</button>
+      <div class="sheet-cat"><span>改分类</span>
+        <select id="sheetCat">${catOptions(book.top, book.sub)}</select></div>
+      <button class="sheet-item danger" data-act="delete">删除这本书</button>
+      <button class="sheet-item cancel" data-act="cancel">取消</button>`, wrap => {
+      wrap.querySelector('[data-act="detail"]').onclick = () => { closeSheet(); show({ name: 'detail', id: book.id }); };
+      wrap.querySelector('[data-act="cancel"]').onclick = closeSheet;
+      wrap.querySelector('#sheetCat').onchange = async e => {
+        const [top, sub] = e.target.value.split('|');
+        book.top = top; book.sub = sub || '';
+        await idbPut('books', book);
+        ctx.toast('分类已改');
+        closeSheet(); show(view);
+      };
+      wrap.querySelector('[data-act="delete"]').onclick = async () => {
+        if (!confirm(`删除《${book.title}》？文件和进度都会删掉。`)) return;
+        await deleteBook(book);
+        closeSheet();
+        ctx.toast('已删除');
+        show(view.name === 'detail' ? { name: 'shelf' } : view);
+      };
+    });
+  }
+  async function deleteBook(book) {
+    const files = filesOf(book.id);
+    for (const f of files) { await idbDel('fileMeta', f.id); await idbDel('fileData', f.id); if (f.nativePath) await deleteNativeFile(f.nativePath); }
+    await idbDel('covers', book.id);
+    await idbDel('books', book.id);
+    localStorage.removeItem(`jingpaiData:${book.id}`);
+    localStorage.removeItem('jingpaiCoverColor:' + book.id);
+    for (const f of files) localStorage.removeItem(`jingpaiProgress:${book.id}:${f.format}`);
+    coverUrls.delete(book.id); colorCache.delete(book.id);
+    await reload();
+  }
+  function bindBookEls(scope = root) {
+    scope.querySelectorAll('[data-book]').forEach(el => el.onclick = e => {
+      if (e.target.closest('[data-more]')) return;
+      show({ name: 'detail', id: el.dataset.book });
+    });
+    scope.querySelectorAll('[data-more]').forEach(btn => btn.onclick = e => {
+      e.stopPropagation();
+      const b = books.find(x => x.id === btn.dataset.more);
+      if (b) bookActionSheet(b);
+    });
+  }
+  function startImport(kind) {
+    show({ name: 'import' });
+    if (isNative()) { nativePick(kind === 'dir'); return; }
+    setTimeout(() => root.querySelector(kind === 'dir' ? '#shDirInput' : '#shFileInput')?.click(), 60);
+  }
+
+  const NAV_ICONS = {
+    home: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11.5 12 4l8 7.5"/><path d="M6.5 9.5V20h11V9.5"/></svg>',
+    shelf: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 20V6"/><path d="M10 20V4"/><path d="M15.5 20l2.2-13"/><path d="M3.5 20h17"/></svg>',
+    stats: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8.5 16v-4M12 16V8.5M15.5 16v-6"/></svg>',
+    me: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 20c1.4-3.4 4-5 7-5s5.6 1.6 7 5"/></svg>',
+  };
+  function shell(active, inner, opts = {}) {
+    root.innerHTML = `<div class="shelf ${opts.cls || ''}">
+      <div class="shelf-scroll" id="shelfScroll">${inner}</div>
+      ${opts.continueCapsule && lastReadBook() ? `
+      <button class="continue-capsule" id="continueCapsule">
+        <span class="cc-cover">${lastReadBook().hasCover ? `<img data-cover="${lastReadBook().id}" alt="">` : esc(lastReadBook().title.slice(0, 1))}</span>
+        <span class="cc-text"><b>${esc(lastReadBook().title)}</b>
+        <span>继续阅读 · ${progressText(lastReadBook())}</span></span>
+        <span class="cc-arrow">›</span>
+      </button>` : ''}
+      <nav class="bottom-capsule">
+        ${[['home', '首页'], ['shelf', '书架'], ['stats', '统计'], ['me', '我的']].map(([n, label]) =>
+          `<button data-nav="${n}" class="${active === n ? 'on' : ''}"><span class="nav-ic">${NAV_ICONS[n]}</span>${label}</button>`).join('')}
+      </nav>
+      <input type="file" id="shFileInput" accept=".epub,.txt,.pdf" multiple hidden>
+      <input type="file" id="shDirInput" webkitdirectory hidden>
+    </div>`;
+    root.querySelectorAll('[data-nav]').forEach(b => b.onclick = () => show({ name: b.dataset.nav }));
+    bindBookEls(root);
+    const cc = root.querySelector('#continueCapsule');
+    if (cc) cc.onclick = () => {
+      const b = lastReadBook();
+      if (b) openBookFile(b, b.progress?.format);
+    };
+    observeCovers(root);
+  }
+
+/* 首页（见山式）：大封面居中横滑切换最近阅读，背景封面主色渐变，
+     书名/作者·已读%，继续阅读胶囊+「…」，下方全部藏书展开 */
+  function viewHome() {
+    if (!books.length) {
+      shell('home', `<div class="home-head"><h1>书架</h1></div>
+        <div class="shelf-empty"><h1>精排阅读器</h1>
+        <p>还没有书。导入手机里的 epub / txt / pdf，<br>先自动分类，确认后再入库。</p>
+        <button class="primary-btn" id="emptyImport">导入图书</button></div>`, { cls: 'home-page' });
+      root.querySelector('#emptyImport').onclick = () => show({ name: 'import' });
+      return;
+    }
+    let hero = books.filter(b => b.lastReadAt).sort((a, b) => b.lastReadAt - a.lastReadAt).slice(0, 10);
+    if (!hero.length) hero = [...books].sort((a, b) => b.createdAt - a.createdAt).slice(0, 10);
+    heroIndex = Math.min(heroIndex, hero.length - 1);
+    const pending = books.filter(b => b.top === '待确认').length;
+    shell('home', `
+      <div class="home-hero" id="homeHero">
+        <div class="home-head"><h1>书架</h1>
+          <span class="home-head-btns">
+            <button class="round-btn" id="homeSearch" aria-label="搜索">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg></button>
+            <span class="plus-capsule"><button id="homeImport" aria-label="导入">＋</button>
+              <button id="homeMore" aria-label="更多">···</button></span>
+          </span></div>
+        <div class="hero-track" id="heroTrack">${hero.map(b => `
+          <div class="hero-slide" data-hero="${b.id}">
+            <button class="hero-cover-wrap" data-book="${b.id}">${coverHtml(b, 'hero')}</button>
+            <div class="hero-title">${esc(b.title)}</div>
+            <div class="hero-sub">${esc(b.author || '佚名')} · 已读 ${progressText(b) === '未读过' ? '0%' : progressText(b)}</div>
+            <div class="hero-btns">
+              <button class="continue-btn" data-read="${b.id}">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.5-4.2-2-8-2v14c3.8 0 6.2.5 8 2 1.8-1.5 4.2-2 8-2V4c-3.8 0-6.2.5-8 2Z"/><path d="M12 6v14"/></svg>
+                ${b.progress?.percent ? '继续阅读' : '开始阅读'}</button>
+              <button class="round-btn hero-more" data-more="${b.id}" aria-label="更多">···</button>
+            </div>
+          </div>`).join('')}
+        </div>
+        <div class="hero-dots">${hero.map((_, i) => `<i class="${i === heroIndex ? 'on' : ''}"></i>`).join('')}</div>
+      </div>
+      <button class="all-books-entry" id="allBooksEntry">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 20V6"/><path d="M10 20V4"/><path d="M15.5 20l2.2-13"/><path d="M3.5 20h17"/></svg>
+        全部藏书 <span>${books.length}</span> <i>∧</i></button>
+      ${pending ? `<button class="pending-banner" id="pendingEntry">待确认 ${pending} 本，点这里批量改类 ›</button>` : ''}
+    `, { cls: 'home-page' });
+    root.querySelector('#homeSearch').onclick = () => show({ name: 'search' });
+    root.querySelector('#homeImport').onclick = () => startImport('file');
+    root.querySelector('#homeMore').onclick = () => openSheet(`
+      <button class="sheet-item" data-act="file">导入文件</button>
+      <button class="sheet-item" data-act="dir">导入整个文件夹</button>
+      <button class="sheet-item cancel" data-act="cancel">取消</button>`, wrap => {
+      wrap.querySelector('[data-act="file"]').onclick = () => { closeSheet(); startImport('file'); };
+      wrap.querySelector('[data-act="dir"]').onclick = () => { closeSheet(); startImport('dir'); };
+      wrap.querySelector('[data-act="cancel"]').onclick = closeSheet;
+    });
+    root.querySelectorAll('[data-read]').forEach(btn => btn.onclick = () => {
+      const b = books.find(x => x.id === btn.dataset.read);
+      if (b) openBookFile(b, b.progress?.format);
+    });
+    root.querySelector('#allBooksEntry').onclick = () => {
+      shelfFilter.top = ''; shelfFilter.sub = '';
+      show({ name: 'shelf' });
+    };
+    root.querySelector('#pendingEntry')?.addEventListener('click', () => {
+      shelfFilter.top = '待确认'; shelfFilter.sub = '';
+      show({ name: 'shelf' });
+    });
+    // 横滑切换 + 背景动态取色
+    const track = root.querySelector('#heroTrack');
+    const heroEl = root.querySelector('#homeHero');
+    const applyBg = async i => {
+      const col = await coverColor(hero[i]);
+      if (col && heroEl.isConnected) heroEl.style.setProperty('--hero-color', col);
+    };
+    if (heroIndex) track.scrollLeft = heroIndex * track.clientWidth;
+    applyBg(heroIndex);
+    let ticking = false;
+    track.addEventListener('scroll', () => {
+      if (ticking) return; ticking = true;
+      requestAnimationFrame(() => {
+        ticking = false;
+        const i = Math.max(0, Math.min(hero.length - 1, Math.round(track.scrollLeft / track.clientWidth)));
+        if (i !== heroIndex) {
+          heroIndex = i;
+          root.querySelectorAll('.hero-dots i').forEach((d, j) => d.classList.toggle('on', j === i));
+          applyBg(i);
+        }
+      });
+    }, { passive: true });
+    // 上滑展开全部藏书
+    const scroll = root.querySelector('#shelfScroll');
+    let ty = null;
+    scroll.addEventListener('touchstart', e => { ty = e.touches[0].clientY; }, { passive: true });
+    scroll.addEventListener('touchend', e => {
+      if (ty === null) return;
+      const dy = e.changedTouches[0].clientY - ty;
+      ty = null;
+      if (dy < -90 && scroll.scrollTop <= 4) {
+        shelfFilter.top = ''; shelfFilter.sub = '';
+        show({ name: 'shelf' });
+      }
+    }, { passive: true });
+  }
+
+/* 书架页（Reeden 式）：顶部「全部⌄」下拉切分类 + 右上「…」菜单，
+     搜索胶囊「搜索 N 本书」，三列网格封面+书名+进度+每本「…」，
+     悬浮继续阅读胶囊，600 本分页懒加载 */
+  function filteredBooks() {
+    let list = books.filter(b =>
+      (!shelfFilter.top || b.top === shelfFilter.top) && (!shelfFilter.sub || b.sub === shelfFilter.sub) &&
+      (!listState.format || filesOf(b.id).some(f => f.format === listState.format)) &&
+      (!listState.status || statusOf(b) === listState.status));
+    const by = {
+      recent: (a, b) => (b.lastReadAt || 0) - (a.lastReadAt || 0) || b.createdAt - a.createdAt,
+      added: (a, b) => b.createdAt - a.createdAt,
+      title: (a, b) => a.title.localeCompare(b.title, 'zh'),
+    };
+    return list.sort(by[listState.sort] || by.recent);
+  }
+  const shelfTitle = () => shelfFilter.sub || shelfFilter.top || '全部';
+  function viewShelf() {
+    const list = filteredBooks();
+    const shown = list.slice(0, listState.shown);
+    const count = (top, sub) => books.filter(b => b.top === top && (!sub || b.sub === sub)).length;
+    shell('shelf', `
+      <div class="shelf-head">
+        <button class="shelf-title" id="catDropdown">${esc(shelfTitle())}<span class="chev">⌄</span></button>
+        <button class="round-btn bordered" id="shelfMore" aria-label="更多">···</button>
+      </div>
+      <div class="cat-panel" id="catPanel" hidden>
+        <button class="cat-item ${!shelfFilter.top ? 'on' : ''}" data-cat="|">全部<span>${books.length}</span></button>
+        <button class="cat-item ${shelfFilter.top === '待确认' ? 'on' : ''}" data-cat="待确认|">待确认<span>${count('待确认')}</span></button>
+        ${Object.entries(CATEGORIES).map(([top, subs]) => `
+          <div class="cat-group">${top}</div>
+          <button class="cat-item ${shelfFilter.top === top && !shelfFilter.sub ? 'on' : ''}" data-cat="${top}|">${top}全部<span>${count(top)}</span></button>
+          ${subs.map(sub => `<button class="cat-item ${shelfFilter.top === top && shelfFilter.sub === sub ? 'on' : ''}"
+            data-cat="${top}|${sub}">${sub}<span>${count(top, sub)}</span></button>`).join('')}`).join('')}
+      </div>
+      <button class="search-capsule" id="shSearchBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
+        搜索 ${books.length} 本书</button>
+      ${shelfFilter.top === '待确认' && list.length ? `<div class="batch-bar">
+          <span>批量改类</span><select id="pendingBatchCat"><option value="">选分类…</option>
+          ${Object.entries(CATEGORIES).flatMap(([top, subs]) => subs.map(sub =>
+            `<option value="${top}|${sub}">${top} / ${sub}</option>`)).join('')}</select>
+          <button class="chip on" id="pendingBatchApply">应用到全部 ${list.length} 本</button></div>` : ''}
+      ${list.length ? (listState.mode === 'grid'
+        ? `<div class="book-grid">${shown.map(bookCard).join('')}</div>`
+        : `<div class="book-list">${shown.map(bookRow).join('')}</div>`)
+        + (list.length > shown.length ? `<button class="load-more" id="loadMore">加载更多（${shown.length} / ${list.length}）</button>` : '')
+        : '<div class="drawer-empty">这里还没有书</div>'}
+    `, { cls: 'shelf-page', continueCapsule: true });
+    const panel = root.querySelector('#catPanel');
+    root.querySelector('#catDropdown').onclick = () => { panel.hidden = !panel.hidden; };
+    panel.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => {
+      const [top, sub] = b.dataset.cat.split('|');
+      shelfFilter.top = top; shelfFilter.sub = sub || '';
+      listState.shown = PAGE_SIZE;
+      viewShelf();
+    });
+    root.querySelector('#shSearchBtn').onclick = () => show({ name: 'search' });
+    root.querySelector('#shelfMore').onclick = () => {
+      const opt = (group, val, label, cur) =>
+        `<button class="sheet-item ${cur === val ? 'on' : ''}" data-${group}="${val}">${label}${cur === val ? '<span class="sheet-check">✓</span>' : ''}</button>`;
+      openSheet(`
+        <button class="sheet-item" data-act="file">导入文件</button>
+        <button class="sheet-item" data-act="dir">导入整个文件夹</button>
+        <div class="sheet-group">排序</div>
+        ${opt('sort', 'recent', '最近阅读', listState.sort)}
+        ${opt('sort', 'added', '添加时间', listState.sort)}
+        ${opt('sort', 'title', '书名', listState.sort)}
+        <div class="sheet-group">布局</div>
+        ${opt('mode', 'grid', '封面网格', listState.mode)}
+        ${opt('mode', 'list', '列表', listState.mode)}
+        <div class="sheet-group">格式</div>
+        ${opt('format', '', '全部格式', listState.format)}
+        ${opt('format', 'epub', 'EPUB', listState.format)}
+        ${opt('format', 'txt', 'TXT', listState.format)}
+        ${opt('format', 'pdf', 'PDF', listState.format)}
+        <div class="sheet-group">状态</div>
+        ${opt('status', '', '全部状态', listState.status)}
+        ${opt('status', 'unread', '未读', listState.status)}
+        ${opt('status', 'reading', '在读', listState.status)}
+        ${opt('status', 'finished', '读完', listState.status)}
+        <button class="sheet-item cancel" data-act="cancel">取消</button>`, wrap => {
+        const rerender = () => { closeSheet(); listState.shown = PAGE_SIZE; viewShelf(); };
+        wrap.querySelector('[data-act="file"]').onclick = () => { closeSheet(); startImport('file'); };
+        wrap.querySelector('[data-act="dir"]').onclick = () => { closeSheet(); startImport('dir'); };
+        wrap.querySelector('[data-act="cancel"]').onclick = closeSheet;
+        wrap.querySelectorAll('[data-sort]').forEach(b => b.onclick = () => { listState.sort = b.dataset.sort; rerender(); });
+        wrap.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => {
+          listState.mode = b.dataset.mode;
+          localStorage.setItem('shelfViewMode', listState.mode);
+          rerender();
+        });
+        wrap.querySelectorAll('[data-format]').forEach(b => b.onclick = () => { listState.format = b.dataset.format; rerender(); });
+        wrap.querySelectorAll('[data-status]').forEach(b => b.onclick = () => { listState.status = b.dataset.status; rerender(); });
+      });
+    };
+    const more = root.querySelector('#loadMore');
+    if (more) {
+      more.onclick = () => { listState.shown += PAGE_SIZE; viewShelf(); };
+      const io = new IntersectionObserver(en => {
+        if (en[0].isIntersecting) { io.disconnect(); listState.shown += PAGE_SIZE; viewShelf(); }
+      }, { rootMargin: '300px' });
+      io.observe(more);
+    }
+    const apply = root.querySelector('#pendingBatchApply');
+    if (apply) apply.onclick = async () => {
+      const val = root.querySelector('#pendingBatchCat').value;
+      if (!val) return ctx.toast('先选分类');
+      const [top, sub] = val.split('|');
+      for (const b of list) { b.top = top; b.sub = sub; await idbPut('books', b); }
+      ctx.toast(`已改类 ${list.length} 本`);
+      viewShelf();
+    };
+  }
+
+  function viewSearch() {
+    shell('shelf', `<div class="list-head"><button class="back-btn" id="searchBack">‹</button>
+        <input class="search-input" id="shelfSearch" placeholder="书名 / 作者 / 拼音首字母" enterkeyhint="search"></div>
+      <div id="searchOut"><div class="drawer-empty">输入关键词搜索 ${books.length} 本书</div></div>`);
+    const input = root.querySelector('#shelfSearch');
+    const out = root.querySelector('#searchOut');
+    root.querySelector('#searchBack').onclick = () => show({ name: 'shelf' });
+    let timer = null;
+    input.oninput = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const q = input.value.trim().toLowerCase();
+        if (!q) { out.innerHTML = `<div class="drawer-empty">输入关键词搜索 ${books.length} 本书</div>`; return; }
+        const hits = books.filter(b =>
+          b.title.toLowerCase().includes(q) || (b.author || '').toLowerCase().includes(q) ||
+          (b.pinyin || '').replace(/\s/g, '').includes(q.replace(/\s/g, ''))).slice(0, 100);
+        out.innerHTML = hits.length
+          ? `<p class="bc-sub" style="padding:4px 2px">找到 ${hits.length} 本</p><div class="book-list">${hits.map(bookRow).join('')}</div>`
+          : '<div class="drawer-empty">没找到</div>';
+        bindBookEls(out);
+        observeCovers(out);
+      }, 160);
+    };
+    setTimeout(() => input.focus(), 60);
+  }
+
+  function catOptions(selTop, selSub) {
+    return [`<option value="待确认|" ${selTop === '待确认' ? 'selected' : ''}>待确认</option>`]
+      .concat(Object.entries(CATEGORIES).flatMap(([top, subs]) => subs.map(sub =>
+        `<option value="${top}|${sub}" ${selTop === top && selSub === sub ? 'selected' : ''}>${top} / ${sub}</option>`))).join('');
+  }
+  function viewDetail(id) {
+    const b = books.find(x => x.id === id);
+    if (!b) return show({ name: 'home' });
+    const files = filesOf(id);
+    const curFormat = b.progress?.format && files.some(f => f.format === b.progress.format)
+      ? b.progress.format : files[0]?.format;
+    shell('shelf', `
+      <div class="list-head"><button class="back-btn" id="detailBack">‹</button><h2>详情</h2></div>
+      <div class="detail-top">${coverHtml(b, 'detail')}
+        <div class="detail-meta"><h1>${esc(b.title)}</h1>
+          <p>${esc(b.author || '佚名')}</p>
+          <p class="bc-sub">${esc(catLabel(b))} · ${files.map(f => `${f.format.toUpperCase()} ${fmtSize(f.size)}`).join(' · ')}</p>
+          ${b.progress?.percent ? `<p class="bc-sub">已读 ${Math.round(b.progress.percent)}%${b.progress.chapterTitle ? ' · ' + esc(b.progress.chapterTitle) : ''}</p>
+          <span class="br-bar"><i style="width:${Math.min(100, b.progress.percent)}%"></i></span>` : ''}
+        </div></div>
+      <div class="chip-row" style="margin:14px 0">
+        ${files.map(f => `<button class="chip ${f.format === curFormat ? 'on' : ''}" data-read-format="${f.format}">${f.format.toUpperCase()}</button>`).join('')}
+      </div>
+      <button class="primary-btn wide" id="detailRead">${b.progress?.percent ? '继续阅读' : '开始阅读'}</button>
+      ${b.description ? `<section class="sh-sec"><h2>简介</h2><p class="detail-desc">${esc(b.description)}</p></section>` : ''}
+      <section class="sh-sec"><h2>分类</h2>
+        <select id="detailCat" class="wide-select">${catOptions(b.top, b.sub)}</select></section>
+      <button class="danger-btn" id="detailDelete">删除这本书</button>`);
+    let readFormat = curFormat;
+    root.querySelector('#detailBack').onclick = () => show({ name: 'shelf' });
+    root.querySelectorAll('[data-read-format]').forEach(btn => btn.onclick = () => {
+      readFormat = btn.dataset.readFormat;
+      root.querySelectorAll('[data-read-format]').forEach(x => x.classList.toggle('on', x === btn));
+    });
+    root.querySelector('#detailRead').onclick = () => openBookFile(b, readFormat);
+    root.querySelector('#detailCat').onchange = async e => {
+      const [top, sub] = e.target.value.split('|');
+      b.top = top; b.sub = sub || '';
+      await idbPut('books', b);
+      ctx.toast('分类已改');
+    };
+    root.querySelector('#detailDelete').onclick = async () => {
+      if (!confirm(`删除《${b.title}》？文件和进度都会删掉。`)) return;
+      await deleteBook(b);
+      ctx.toast('已删除');
+      show({ name: 'shelf' });
+    };
+  }
+
+  async function openBookFile(book, format) {
+    const files = filesOf(book.id);
+    const meta = files.find(f => f.format === format) || files[0];
+    if (!meta) return ctx.toast('这本书没有文件');
+    let blob = meta.nativePath ? await nativeFileBlob(meta.nativePath).catch(() => null)
+      : await idbGet('fileData', meta.id);
+    if (!blob) return ctx.toast('文件读不出来，可能已被清理');
+    ctx.openReader(book, meta, blob);
+  }
+
+  /* ---------- 导入：批量/文件夹扫描 → 自动分类预览 → 确认入库 ---------- */
+  async function parseImportFile(file, nativePath = '') {
+    const format = file.name.split('.').pop().toLowerCase();
+    if (!['epub', 'txt', 'pdf'].includes(format)) throw new Error('不支持的格式');
+    const buf = nativePath ? await (await nativeFileBlob(nativePath)).arrayBuffer()
+      : await file.arrayBuffer();
+    const sha256 = await sha256Hex(buf);
+    let meta;
+    if (format === 'epub') meta = await parseEpub(file, buf);
+    else if (format === 'pdf') {
+      try { meta = await parsePdf(file, buf); }
+      catch (e) { meta = { ...parseFilename(file.name), description: '', subjects: [], coverBlob: null, parseWarn: 'PDF 解析失败：' + e.message }; }
+    } else meta = { ...parseFilename(file.name), description: '', subjects: [], coverBlob: null };
+    const c = classifyBook({ ...meta, filename: file.name });
+    return {
+      key: uid(), file, nativePath, format, sha256,
+      title: meta.title, author: meta.author || '', description: meta.description || '',
+      subjects: meta.subjects || [], coverBlob: meta.coverBlob || null,
+      coverUrl: meta.coverBlob ? URL.createObjectURL(meta.coverBlob) : '',
+      top: c.top, sub: c.sub, reason: meta.parseWarn || c.reason,
+      state: 'ready', error: '', checked: true,
+    };
+  }
+  function markDuplicates() {
+    const existingSha = new Set(fileMetas.map(f => f.sha256).filter(Boolean));
+    const seenSha = new Set();
+    const keyCount = new Map();
+    for (const it of importItems) {
+      if (it.state === 'error') continue;
+      const k = normKey(it.title, it.author);
+      keyCount.set(k, (keyCount.get(k) || 0) + 1);
+    }
+    for (const it of importItems) {
+      if (it.state === 'error') continue;
+      // 按内容去重（SHA-256）：改了文件名也能识别（见山式）
+      if (it.sha256 && (existingSha.has(it.sha256) || seenSha.has(it.sha256))) {
+        it.state = 'duplicate'; it.checked = false;
+      } else {
+        if (it.state === 'duplicate') { it.state = 'ready'; it.checked = true; }
+        if (it.sha256) seenSha.add(it.sha256);
+      }
+      it.mergeHint = keyCount.get(normKey(it.title, it.author)) > 1 ||
+        books.some(b => normKey(b.title, b.author) === normKey(it.title, it.author));
+    }
+  }
+  async function addFiles(fileList) {
+    const files = [...fileList].filter(f => /\.(epub|txt|pdf)$/i.test(f.name));
+    if (!files.length) return ctx.toast('没有 epub / txt / pdf 文件');
+    const bar = root.querySelector('#importProgress');
+    let done = 0;
+    for (const f of files) {
+      try { importItems.push(await parseImportFile(f, f.path || '')); }
+      catch (e) {
+        importItems.push({ key: uid(), file: f, nativePath: f.path || '', format: f.name.split('.').pop().toLowerCase(),
+          title: parseFilename(f.name).title, author: '', top: '待确认', sub: '',
+          reason: '', state: 'error', error: e.message, checked: false, coverUrl: '' });
+      }
+      done++;
+      if (bar) {
+        bar.hidden = false;
+        bar.innerHTML = `<div class="up-bar"><i style="width:${Math.round(done / files.length * 100)}%"></i></div>
+          <p class="bc-sub">正在解析 ${done} / ${files.length}：${esc(f.name)}</p>`;
+      }
+      if (done % 8 === 0) await new Promise(r => setTimeout(r, 0)); // 让进度条喘气，600 本不卡死
+    }
+    markDuplicates();
+    renderImportPreview();
+  }
+  async function nativePick(folder) {
+    try {
+      ctx.toast('正在复制到 App 内…');
+      const files = await pickBooks(folder);
+      if (files.length) await addFiles(files);
+    } catch (e) { ctx.toast('选择文件失败：' + (e.message || e)); }
+  }
+  function viewImport() {
+    shell('shelf', `
+      <div class="list-head"><button class="back-btn" id="importBack">‹</button><h2>导入图书</h2></div>
+      <div class="import-drop" id="importDrop"><b>点这里选书（可多选）</b>
+        <p class="bc-sub">epub / txt / pdf，先自动分类，确认后再入库</p></div>
+      <button class="chip wide-chip" id="importDir">导入整个文件夹（扫描子目录）</button>
+      <div id="importProgress" hidden></div>
+      <div id="importPreview"></div>`);
+    root.querySelector('#importBack').onclick = () => show({ name: 'shelf' });
+    const input = root.querySelector('#shFileInput');
+    const dir = root.querySelector('#shDirInput');
+    root.querySelector('#importDrop').onclick = () => isNative() ? nativePick(false) : input.click();
+    root.querySelector('#importDir').onclick = () => isNative() ? nativePick(true) : dir.click();
+    input.onchange = async () => { await addFiles(input.files); input.value = ''; };
+    dir.onchange = async () => { await addFiles(dir.files); dir.value = ''; };
+    renderImportPreview();
+  }
+  let previewShown = PAGE_SIZE;
+  function renderImportPreview() {
+    const box = root.querySelector('#importPreview');
+    if (!box) return;
+    if (!importItems.length) {
+      box.innerHTML = importSummary
+        ? `<div class="import-summary">导入完成：新增 ${importSummary.added} 本 · 合并 ${importSummary.merged} 本 · 重复跳过 ${importSummary.duplicate} 本 · 失败 ${importSummary.failed} 本
+           <br><button class="primary-btn" id="impGoHome" style="margin-top:12px">去书架看看</button></div>`
+        : '';
+      box.querySelector('#impGoHome')?.addEventListener('click', () => show({ name: 'home' }));
+      return;
+    }
+    const stateText = { ready: '', duplicate: '已有相同文件，跳过', error: '解析失败', done: '✓ 已入库', merged: '✓ 已合并' };
+    const shown = importItems.slice(0, previewShown);
+    box.innerHTML = `
+      ${importSummary ? `<div class="import-summary">导入完成：新增 ${importSummary.added} 本 · 合并 ${importSummary.merged} 本 · 重复跳过 ${importSummary.duplicate} 本 · 失败 ${importSummary.failed} 本
+        <br><button class="primary-btn" id="impGoHome" style="margin-top:12px">去书架看看</button></div>` : ''}
+      <div class="sh-sec-head" style="margin-top:16px"><h2>预览 ${importItems.length} 本</h2>
+        <span class="bc-sub">待确认 ${importItems.filter(i => i.top === '待确认' && i.state === 'ready').length} · 重复 ${importItems.filter(i => i.state === 'duplicate').length} · 失败 ${importItems.filter(i => i.state === 'error').length}</span></div>
+      <div class="batch-bar">
+        <button class="chip" id="impSelAll">全选</button>
+        <button class="chip" id="impSelPending">只选待确认</button>
+        <select id="impBatchCat"><option value="">批量改类…</option>
+          ${Object.entries(CATEGORIES).flatMap(([top, subs]) => subs.map(sub =>
+            `<option value="${top}|${sub}">${top} / ${sub}</option>`)).join('')}</select>
+      </div>
+      <div class="preview-list">${shown.map(it => `
+        <div class="preview-item" data-key="${it.key}">
+          <input type="checkbox" class="imp-check" ${it.checked ? 'checked' : ''} ${it.state !== 'ready' ? 'disabled' : ''}>
+          <div class="cover small"><div class="ct">${esc(it.title)}</div>${it.coverUrl ? `<img src="${it.coverUrl}" alt="">` : ''}</div>
+          <div class="imp-fields">
+            <input class="imp-title" value="${esc(it.title)}" ${it.state !== 'ready' ? 'disabled' : ''}>
+            <input class="imp-author" value="${esc(it.author)}" placeholder="作者" ${it.state !== 'ready' ? 'disabled' : ''}>
+            <div class="imp-row">
+              <select class="imp-cat" ${it.state !== 'ready' ? 'disabled' : ''}>${catOptions(it.top, it.sub)}</select>
+              <span class="bc-sub">${it.format.toUpperCase()} · ${fmtSize(it.file.size)}</span>
+              <button class="chip imp-remove">移除</button>
+            </div>
+            <p class="bc-sub">${esc(it.reason)}${it.mergeHint && it.state === 'ready' ? ' · 同书多格式，将合并' : ''}${stateText[it.state] ? ' · ' + stateText[it.state] : ''}${it.error ? ' · ' + esc(it.error) : ''}</p>
+          </div>
+        </div>`).join('')}</div>
+      ${importItems.length > shown.length ? `<button class="load-more" id="impMore">加载更多（${shown.length} / ${importItems.length}）</button>` : ''}
+      <button class="primary-btn wide" id="impCommit">确认入库（${importItems.filter(i => i.checked && i.state === 'ready').length} 本）</button>`;
+    const sync = () => {
+      box.querySelectorAll('.preview-item').forEach(el => {
+        const it = importItems.find(x => x.key === el.dataset.key);
+        if (!it) return;
+        it.title = el.querySelector('.imp-title').value.trim() || it.title;
+        it.author = el.querySelector('.imp-author').value.trim();
+        const [t, s] = el.querySelector('.imp-cat').value.split('|');
+        it.top = t; it.sub = s || '';
+        it.checked = el.querySelector('.imp-check').checked;
+      });
+    };
+    box.querySelectorAll('.imp-remove').forEach(btn => btn.onclick = () => {
+      sync();
+      const key = btn.closest('.preview-item').dataset.key;
+      const removed = importItems.find(x => x.key === key);
+      if (removed?.nativePath) deleteNativeFile(removed.nativePath);
+      importItems = importItems.filter(x => x.key !== key);
+      markDuplicates();
+      renderImportPreview();
+    });
+    box.querySelector('#impSelAll').onclick = () => { sync(); importItems.forEach(i => { if (i.state === 'ready') i.checked = true; }); renderImportPreview(); };
+    box.querySelector('#impSelPending').onclick = () => { sync(); importItems.forEach(i => { i.checked = i.state === 'ready' && i.top === '待确认'; }); renderImportPreview(); };
+    box.querySelector('#impBatchCat').onchange = e => {
+      if (!e.target.value) return;
+      sync();
+      const [t, s] = e.target.value.split('|');
+      importItems.forEach(i => { if (i.checked && i.state === 'ready') { i.top = t; i.sub = s; } });
+      renderImportPreview();
+    };
+    const more = box.querySelector('#impMore');
+    if (more) more.onclick = () => { sync(); previewShown += PAGE_SIZE; renderImportPreview(); };
+    box.querySelector('#impCommit').onclick = async () => { sync(); await commitImport(); };
+    box.querySelector('#impGoHome')?.addEventListener('click', () => show({ name: 'home' }));
+  }
+  async function commitImport() {
+    const todo = importItems.filter(i => i.checked && i.state === 'ready');
+    if (!todo.length) return ctx.toast('没有要入库的书');
+    const bar = root.querySelector('#importProgress');
+    const summary = { added: 0, merged: 0, duplicate: importItems.filter(i => i.state === 'duplicate').length,
+      failed: importItems.filter(i => i.state === 'error').length };
+    let done = 0;
+    for (const it of todo) {
+      try {
+        const key = normKey(it.title, it.author);
+        let book = books.find(b => normKey(b.title, b.author) === key);
+        const isNew = !book;
+        if (!book) {
+          book = { id: uid(), title: it.title, author: it.author, description: it.description,
+            subjects: it.subjects, top: it.top, sub: it.sub, hasCover: !!it.coverBlob,
+            pinyin: pinyinOf(it.title) + ' ' + pinyinOf(it.author),
+            createdAt: Date.now(), lastReadAt: 0, progress: null };
+          books.push(book);
+          await idbPut('books', book);
+          if (it.coverBlob) await idbPut('covers', it.coverBlob, book.id);
+          summary.added++;
+        } else {
+          summary.merged++;
+          if (!book.hasCover && it.coverBlob) {
+            book.hasCover = true;
+            await idbPut('books', book);
+            await idbPut('covers', it.coverBlob, book.id);
+          }
+          if (!book.description && it.description) { book.description = it.description; await idbPut('books', book); }
+        }
+        const meta = { id: uid(), bookId: book.id, format: it.format, name: it.file.name,
+          size: it.file.size, sha256: it.sha256, addedAt: Date.now(),
+          ...(it.nativePath ? { nativePath: it.nativePath } : {}) };
+        if (!it.nativePath) await idbPut('fileData', it.file, meta.id);
+        await idbPut('fileMeta', meta);
+        fileMetas.push(meta);
+        it.state = isNew ? 'done' : 'merged';
+      } catch (e) {
+        it.state = 'error'; it.error = e.message; summary.failed++;
+      }
+      done++;
+      if (bar) {
+        bar.hidden = false;
+        bar.innerHTML = `<div class="up-bar"><i style="width:${Math.round(done / todo.length * 100)}%"></i></div>
+          <p class="bc-sub">正在入库 ${done} / ${todo.length}：${esc(it.title)}</p>`;
+      }
+      if (done % 8 === 0) await new Promise(r => setTimeout(r, 0));
+    }
+    importSummary = summary;
+    // 没入库的原生暂存文件（重复/未选/失败）删掉，不占空间
+    for (const i of importItems) {
+      if (i.nativePath && i.state !== 'done' && i.state !== 'merged') await deleteNativeFile(i.nativePath);
+    }
+    importItems = importItems.filter(i => i.state === 'error');
+    previewShown = PAGE_SIZE;
+    await reload();
+    ctx.toast(`入库完成：新增 ${summary.added} · 合并 ${summary.merged} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`);
+    renderImportPreview();
+  }
+
+  /* ---------- 统计（独立页）/ 我的：用量 / 字体 / 导出 ---------- */
+  function aggregateStats() {
+    const agg = { total: 0, days: {}, pages: 0, chars: 0, dayPages: {}, dayChars: {}, perBook: new Map() };
+    const add = (map, src) => { for (const [k, v] of Object.entries(src || {})) map[k] = (map[k] || 0) + v; };
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k.startsWith('jingpaiData:')) continue;
+      try {
+        const st = JSON.parse(localStorage.getItem(k) || '{}').stats || {};
+        agg.total += st.totalSec || 0;
+        agg.pages += st.pages || 0;
+        agg.chars += st.chars || 0;
+        add(agg.days, st.days); add(agg.dayPages, st.dayPages); add(agg.dayChars, st.dayChars);
+        agg.perBook.set(k.slice('jingpaiData:'.length), st);
+      } catch {}
+    }
+    return agg;
+  }
+  const fmtDur = sec => {
+    sec = Math.floor(sec || 0);
+    if (sec < 60) return sec + '秒';
+    if (sec < 3600) return Math.floor(sec / 60) + '分钟';
+    return Math.floor(sec / 3600) + '小时' + Math.floor(sec % 3600 / 60) + '分';
+  };
+  function heatmapHtml(days) {
+    // 近一年热力图（见山式）：按周排格，点日期看当天时长
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const start = new Date(today); start.setDate(start.getDate() - 363);
+    start.setDate(start.getDate() - start.getDay()); // 对齐周日
+    const cells = [];
+    for (let d = new Date(start); d <= today; d.setDate(d.getDate() + 1)) {
+      const key = d.toLocaleDateString('sv-SE');
+      const sec = days[key] || 0;
+      const level = sec === 0 ? 0 : sec < 600 ? 1 : sec < 1800 ? 2 : sec < 3600 ? 3 : 4;
+      cells.push(`<button class="heat-cell lv${level}" data-day="${key}" data-sec="${sec}" aria-label="${key}"></button>`);
+    }
+    return `<div class="heatmap">${cells.join('')}</div><p class="bc-sub" id="heatInfo">点格子看当天读了多久</p>`;
+  }
+  /* 阅读统计（照 Readest 参考图结构，数据真算）：
+     时长卡周/月/年柱状图、活动卡全年热力图+读书日历、
+     概览卡今天/速度/连续天数、全部时间卡+按书籍统计 */
+  const statsState = { period: 'week', offset: 0, year: new Date().getFullYear() };
+  const dayKey = d => d.toLocaleDateString('sv-SE');
+  const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const fmtDurLong = sec => {
+    sec = Math.floor(sec || 0);
+    if (sec < 60) return `${sec} 秒`;
+    if (sec < 3600) return `${Math.floor(sec / 60)} 分钟`;
+    const m = Math.floor(sec % 3600 / 60);
+    return `${Math.floor(sec / 3600)} 小时${m ? ' ' + m + ' 分钟' : ''}`;
+  };
+  const speedOf = (chars, sec) => sec >= 20 && chars > 0 ? Math.round(chars / (sec / 60)) : 0;
+  function streaks(days) {
+    const has = k => (days[k] || 0) > 0;
+    let cur = 0;
+    let d = new Date(); d.setHours(0, 0, 0, 0);
+    if (!has(dayKey(d))) d = addDays(d, -1); // 今天还没读不算断
+    while (has(dayKey(d))) { cur++; d = addDays(d, -1); }
+    let best = 0, run = 0, prev = null;
+    for (const k of Object.keys(days).filter(has).sort()) {
+      const t = new Date(k + 'T00:00:00').getTime();
+      run = prev !== null && t - prev === 86400000 ? run + 1 : 1;
+      best = Math.max(best, run); prev = t;
+    }
+    return { cur, best };
+  }
+  function periodData(agg) {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const { period, offset } = statsState;
+    let bars = [], rangeLabel = '', elapsed = 1;
+    if (period === 'week') {
+      const start = addDays(today, -today.getDay() + offset * 7);
+      const labels = ['日', '一', '二', '三', '四', '五', '六'];
+      bars = labels.map((label, i) => ({ label, sec: agg.days[dayKey(addDays(start, i))] || 0 }));
+      const end = addDays(start, 6);
+      const f = d => `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+      rangeLabel = `${f(start)} – ${f(end)}`;
+      elapsed = offset === 0 ? today.getDay() + 1 : 7;
+    } else if (period === 'month') {
+      const base = new Date(today.getFullYear(), today.getMonth() + offset, 1);
+      const n = new Date(base.getFullYear(), base.getMonth() + 1, 0).getDate();
+      bars = Array.from({ length: n }, (_, i) => ({
+        label: (i + 1) % 5 === 1 || i === n - 1 ? String(i + 1) : '',
+        sec: agg.days[dayKey(new Date(base.getFullYear(), base.getMonth(), i + 1))] || 0,
+      }));
+      rangeLabel = `${base.getFullYear()} 年 ${base.getMonth() + 1} 月`;
+      elapsed = offset === 0 ? today.getDate() : n;
+    } else {
+      const y = today.getFullYear() + offset;
+      bars = Array.from({ length: 12 }, (_, m) => {
+        let sec = 0;
+        const n = new Date(y, m + 1, 0).getDate();
+        for (let d = 1; d <= n; d++) sec += agg.days[dayKey(new Date(y, m, d))] || 0;
+        return { label: `${m + 1}月`, sec };
+      });
+      rangeLabel = `${y} 年`;
+      elapsed = offset === 0
+        ? Math.floor((today - new Date(y, 0, 1)) / 86400000) + 1 : 365;
+    }
+    const total = bars.reduce((a, b) => a + b.sec, 0);
+    return { bars, rangeLabel, total, avg: total / Math.max(1, elapsed) };
+  }
+  function viewStats() {
+    const agg = aggregateStats();
+    const todayKey = dayKey(new Date());
+    const todaySec = agg.days[todayKey] || 0;
+    const pd = periodData(agg);
+    const maxBar = Math.max(1, ...pd.bars.map(b => b.sec));
+    const year = statsState.year;
+    let yearTotal = 0;
+    const monthGrids = Array.from({ length: 12 }, (_, m) => {
+      const n = new Date(year, m + 1, 0).getDate();
+      const firstDow = new Date(year, m, 1).getDay();
+      const cells = [];
+      for (let i = 0; i < firstDow; i++) cells.push('<i class="act-cell empty"></i>');
+      for (let d = 1; d <= n; d++) {
+        const sec = agg.days[dayKey(new Date(year, m, d))] || 0;
+        yearTotal += sec;
+        const lv = sec === 0 ? 0 : sec < 600 ? 1 : sec < 1800 ? 2 : sec < 3600 ? 3 : 4;
+        cells.push(`<i class="act-cell lv${lv}" title="${year}/${m + 1}/${d}"></i>`);
+      }
+      return `<div class="act-month"><span>${m + 1}月</span><div class="act-grid">${cells.join('')}</div></div>`;
+    }).join('');
+    const st = streaks(agg.days);
+    const readBooks = books.filter(b => {
+      const s = agg.perBook.get(b.id);
+      return (s?.totalSec || 0) > 0 || (s?.pages || 0) > 0 || b.lastReadAt;
+    }).length;
+    const row = (label, val) => `<div class="stat-row"><span>${label}</span><b>${val}</b></div>`;
+    shell('stats', `
+      <div class="stats-head"><h1>阅读统计</h1></div>
+      <div class="stat-sec-label">阅读时长</div>
+      <section class="stat-card">
+        <div class="stat-seg">${[['week', '周'], ['month', '月'], ['year', '年']].map(([k, n]) =>
+          `<button data-period="${k}" class="${statsState.period === k ? 'on' : ''}">${n}</button>`).join('')}</div>
+        <div class="stat-range"><span>${pd.rangeLabel}</span>
+          <span class="stat-arrows">
+            <button id="periodPrev" aria-label="上一段">‹</button>
+            <button id="periodNext" aria-label="下一段" ${statsState.offset >= 0 ? 'disabled' : ''}>›</button>
+          </span></div>
+        <div class="stat-total">${fmtDurLong(pd.total)}</div>
+        <div class="stat-avg">日均 ${fmtDurLong(pd.avg)}</div>
+        <div class="bar-chart">${pd.bars.map(b => `
+          <div class="bar-col"><div class="bar" style="height:${Math.max(0, b.sec / maxBar * 100)}%"></div>
+          <span>${b.label}</span></div>`).join('')}</div>
+      </section>
+      <div class="stat-sec-label">活动</div>
+      <section class="stat-card">
+        <div class="stat-range"><span class="stat-year">${year}</span>
+          <span class="stat-arrows">
+            <button id="yearPrev" aria-label="上一年">‹</button>
+            <button id="yearNext" aria-label="下一年" ${year >= new Date().getFullYear() ? 'disabled' : ''}>›</button>
+          </span></div>
+        <div class="act-months">${monthGrids}</div>
+        <div class="act-foot"><span>${year} 年共 ${fmtDurLong(yearTotal)}</span>
+          <span class="act-legend">少 ${[0, 1, 2, 3, 4].map(l => `<i class="act-cell lv${l}"></i>`).join('')} 更多</span></div>
+        <button class="stat-entry" id="goCalendar">
+          <span class="stat-entry-ic">▦</span>读书日历<span class="stat-entry-arrow">›</span></button>
+      </section>
+      <div class="stat-sec-label">概览</div>
+      <section class="stat-card rows">
+        ${row('今天', fmtDurLong(todaySec))}
+        ${row('今日阅读速度', speedOf(agg.dayChars[todayKey] || 0, todaySec) + ' 字/分钟')}
+        ${row('当前连续天数', st.cur + ' 天')}
+        ${row('最长连续天数', st.best + ' 天')}
+      </section>
+      <div class="stat-sec-label">全部时间</div>
+      <section class="stat-card rows">
+        ${row('阅读时长', fmtDurLong(agg.total))}
+        ${row('阅读速度', speedOf(agg.chars, agg.total) + ' 字/分钟')}
+        ${row('书籍', readBooks)}
+        ${row('页数', agg.pages)}
+        <button class="stat-entry" id="goBookStats">
+          <span class="stat-entry-ic">▤</span>按书籍统计<span class="stat-entry-arrow">›</span></button>
+      </section>`);
+    root.querySelectorAll('[data-period]').forEach(b => b.onclick = () => {
+      statsState.period = b.dataset.period; statsState.offset = 0; viewStats();
+    });
+    root.querySelector('#periodPrev').onclick = () => { statsState.offset--; viewStats(); };
+    root.querySelector('#periodNext').onclick = () => {
+      if (statsState.offset < 0) { statsState.offset++; viewStats(); }
+    };
+    root.querySelector('#yearPrev').onclick = () => { statsState.year--; viewStats(); };
+    root.querySelector('#yearNext').onclick = () => {
+      if (statsState.year < new Date().getFullYear()) { statsState.year++; viewStats(); }
+    };
+    root.querySelector('#goCalendar').onclick = () => show({ name: 'statsCalendar' });
+    root.querySelector('#goBookStats').onclick = () => show({ name: 'statsBooks' });
+  }
+  function viewStatsCalendar() {
+    const agg = aggregateStats();
+    const days = Object.keys(agg.days).filter(k => agg.days[k] > 0).sort().reverse();
+    const weekNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+    shell('stats', `
+      <div class="list-head"><button class="back-btn" id="calBack">‹</button><h2>读书日历</h2></div>
+      ${days.length ? days.map(k => {
+        const d = new Date(k + 'T00:00:00');
+        const titles = books.filter(b => (agg.perBook.get(b.id)?.days?.[k] || 0) > 0)
+          .map(b => b.title);
+        return `<div class="cal-day">
+          <div class="cal-day-head"><b>${k} ${weekNames[d.getDay()]}</b>
+            <span>${fmtDurLong(agg.days[k])}</span></div>
+          <p class="bc-sub">${agg.dayPages[k] || 0} 页 · 约 ${agg.dayChars[k] || 0} 字${titles.length ? ' · ' + esc(titles.join('、')) : ''}</p>
+        </div>`;
+      }).join('') : '<div class="drawer-empty">还没有阅读记录</div>'}`);
+    root.querySelector('#calBack').onclick = () => show({ name: 'stats' });
+  }
+  function viewStatsBooks() {
+    const agg = aggregateStats();
+    const list = books.map(b => ({ b, s: agg.perBook.get(b.id) || {} }))
+      .sort((a, b) => (b.s.totalSec || 0) - (a.s.totalSec || 0));
+    shell('stats', `
+      <div class="list-head"><button class="back-btn" id="bsBack">‹</button><h2>按书籍统计</h2></div>
+      ${list.length ? list.map(({ b, s }) => `
+        <div class="book-row" data-book="${b.id}" role="button" tabindex="0">
+          ${coverHtml(b, 'small')}
+          <span class="br-main"><span class="bc-title">${esc(b.title)}</span>
+          <span class="bc-sub">${fmtDurLong(s.totalSec || 0)} · ${s.pages || 0} 页 · 已读 ${progressText(b)}</span></span>
+          <span class="bc-progress">${speedOf(s.chars || 0, s.totalSec || 0) || ''}${speedOf(s.chars || 0, s.totalSec || 0) ? ' 字/分' : ''}</span>
+        </div>`).join('') : '<div class="drawer-empty">还没有书</div>'}`);
+    root.querySelector('#bsBack').onclick = () => show({ name: 'stats' });
+  }
+  async function viewMe() {
+    const totalBytes = fileMetas.reduce((s, f) => s + (f.size || 0), 0);
+    const fontMeta = await idbGet('kv', 'fontMeta').catch(() => null);
+    shell('me', `
+      <div class="page-head"><h1>我的</h1></div>
+      <div class="me-stats">
+        <div><b>${books.length}</b><span>本书</span></div>
+        <div><b>${fileMetas.length}</b><span>个文件</span></div>
+        <div><b>${fmtSize(totalBytes)}</b><span>占用空间</span></div>
+      </div>
+      <section class="sh-sec"><h2>字体</h2>
+        <div class="me-row"><span>正文字体</span><span class="bc-sub">${esc(ctx.fontName())}</span></div>
+        <div class="chip-row">
+          <button class="chip" id="meFontUpload">上传自备字体</button>
+          ${fontMeta ? `<button class="chip" id="meFontClear">移除自备字体（${esc(fontMeta.name)}）</button>` : ''}
+        </div>
+        <input type="file" id="meFontFile" accept=".ttf,.otf,.woff,.woff2" hidden>
+      </section>
+      <section class="sh-sec"><h2>数据</h2>
+        <button class="chip" id="meExport">导出书库元数据 JSON</button>
+      </section>`);
+    const fontInput = root.querySelector('#meFontFile');
+    root.querySelector('#meFontUpload').onclick = () => fontInput.click();
+    fontInput.onchange = async () => {
+      const f = fontInput.files[0]; if (!f) return;
+      if (f.size > 30 * 1024 * 1024) return ctx.toast('字体文件超过 30MB');
+      await ctx.setCustomFont(f, f.name.replace(/\.(ttf|otf|woff2?)$/i, ''));
+      ctx.toast('自备字体已保存，只在本机');
+      viewMe();
+    };
+    root.querySelector('#meFontClear')?.addEventListener('click', async () => {
+      await ctx.clearCustomFont();
+      ctx.toast('已移除自备字体');
+      viewMe();
+    });
+    root.querySelector('#meExport').onclick = () => {
+      const data = { exportedAt: new Date().toISOString(),
+        books: books.map(b => ({ ...b, files: filesOf(b.id) })) };
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+      a.download = 'jingpai-library.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    };
+  }
+
+  function show(v) {
+    // 旧入口兼容：list/cats 映射到新书架页（分类下拉）
+    if (v.name === 'list') {
+      shelfFilter.top = v.top || ''; shelfFilter.sub = v.sub || '';
+      v = { name: 'shelf' };
+    }
+    if (v.name === 'cats') v = { name: 'shelf' };
+    view = v;
+    if (v.name === 'shelf') listState.shown = PAGE_SIZE;
+    if (v.name === 'home') viewHome();
+    else if (v.name === 'shelf') viewShelf();
+    else if (v.name === 'stats') viewStats();
+    else if (v.name === 'statsCalendar') viewStatsCalendar();
+    else if (v.name === 'statsBooks') viewStatsBooks();
+    else if (v.name === 'search') viewSearch();
+    else if (v.name === 'detail') viewDetail(v.id);
+    else if (v.name === 'import') viewImport();
+    else if (v.name === 'me') viewMe();
+  }
+
+  return {
+    async init() {
+      try { await reload(); } catch (e) { console.error('书库读取失败，先显示空书架', e); }
+      // 清掉上次导入没入库就退出的原生暂存文件
+      if (isNative()) cleanupOrphans(fileMetas.map(f => f.nativePath).filter(Boolean));
+      show({ name: 'home' });
+    },
+    show,
+    async refresh() { await reload(); show(view.name === 'detail' ? { name: 'home' } : view); },
+    get books() { return books; },
+    get fileMetas() { return fileMetas; },
+    // 阅读进度回写（app.js 在 relocate/返回时调用）
+    async updateProgress(bookId, progress) {
+      const b = books.find(x => x.id === bookId);
+      if (!b) return;
+      b.progress = { ...progress, updatedAt: Date.now() };
+      b.lastReadAt = Date.now();
+      await idbPut('books', b);
+    },
+    // 导入时先做 vhea 字节修正再存（天真体原文件 WebView 会拒载），返回修正后的 Blob 供界面直接用
+    async saveFont(file, name) {
+      const fixed = await fixFontBlob(file);
+      await idbPut('kv', fixed, 'fontBlob');
+      await idbPut('kv', { name, savedAt: Date.now() }, 'fontMeta');
+      return fixed;
+    },
+    async loadFont() {
+      const [blob, meta] = await Promise.all([idbGet('kv', 'fontBlob'), idbGet('kv', 'fontMeta')]);
+      if (!blob) return null;
+      // 旧版本存下的未修正字体读取时顺手修正并回写
+      const fixed = await fixFontBlob(blob);
+      if (fixed !== blob) await idbPut('kv', fixed, 'fontBlob').catch(() => {});
+      return { blob: fixed, name: meta?.name || '自备字体' };
+    },
+    async clearFont() { await idbDel('kv', 'fontBlob'); await idbDel('kv', 'fontMeta'); },
+    // 本地自动化测试用：造元数据书验 600 本列表分页/懒加载（不含文件）
+    async debugSeed(n) {
+      const tops = Object.entries(CATEGORIES);
+      for (let i = 0; i < n; i++) {
+        const [top, subs] = tops[i % tops.length];
+        const b = { id: 'seed' + i, title: '测试书' + i, author: '作者' + (i % 50),
+          description: '', subjects: [], top, sub: subs[i % subs.length], hasCover: false,
+          pinyin: 'ceshishu' + i, createdAt: Date.now() - i * 1000, lastReadAt: 0, progress: null };
+        await idbPut('books', b);
+      }
+      await reload();
+    },
+  };
+}
