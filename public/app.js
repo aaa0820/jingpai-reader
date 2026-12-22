@@ -29,12 +29,16 @@ const THEMES = [
 const settings = {
   mode: 'paginated', pageAnim: 'simulation', original: true, font: 'custom', bg: '#ececea', margin: 22,
   justify: false, indent: null, brightness: 1, night: false, prevBg: null,
+  appearance: 'light', accent: '#333333',
+  translateEngine: 'baidu', translateEngineName: '百度翻译',
+  dictEngine: 'auto', dictEngineName: '汉典 / 有道（自动）',
   autoPage: false, autoSec: 15, volumeKeys: true, keepAwake: false, ttsRate: 1,
   fontUrl: '/private/font.ttf', defaultFontUrl: 'vendor/noto-sans-sc-350-subset.woff2',
   ...FONT_PRESETS.custom,
   ...JSON.parse(localStorage.getItem('jingpaiSettings') || '{}'),
 };
 let reader = null;      // 引擎实例
+let pendingTtsBookId = null;
 let loc = null;         // 最近一次 relocate
 let bookTitle = '';
 let clockTimer = null;
@@ -130,6 +134,16 @@ function toast(msg) {
   setTimeout(() => el.remove(), 2200);
 }
 function persistSettings() { localStorage.setItem('jingpaiSettings', JSON.stringify(settings)); }
+const APP_VERSION = '1.0.13';
+function applyAppearance() {
+  const dark = settings.appearance === 'dark' ||
+    (settings.appearance === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.appearance = dark ? 'dark' : 'light';
+  document.documentElement.style.setProperty('--accent', settings.accent || '#1c7fe0');
+}
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => {
+  if (settings.appearance === 'system') applyAppearance();
+});
 function isDark(bg) {
   const n = parseInt((bg || '#ececea').slice(1), 16);
   return (0.2126 * (n >> 16) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) < 110;
@@ -313,6 +327,10 @@ async function openBook(buffer, fallbackTitle = '', opts = {}) {
     applyBrightness();
     if (settings.keepAwake) applyKeepAwake(true);
     startStats(); updateStatsRow(); scheduleAuto();
+    if (pendingTtsBookId && currentBook?.id === pendingTtsBookId) {
+      pendingTtsBookId = null;
+      openTtsFull('focus').then(() => startTts());
+    }
   } catch (e) {
     $('#rBody').innerHTML = `<div class="boot">打开失败：${esc(e.message)}</div>`;
   }
@@ -671,6 +689,7 @@ function onSelectText(sel) {
       <button data-act="dict">词典</button>
       <button data-act="translate">翻译</button>
       <button data-act="read">朗读</button>
+      <button data-act="word">生词</button>
     </div>`);
   el.querySelectorAll('[data-color]').forEach(b => b.onclick = () => addHighlight(b.dataset.color));
   el.querySelectorAll('[data-act]').forEach(b => b.onclick = () => selAction(b.dataset.act));
@@ -761,12 +780,30 @@ function selAction(act) {
     const ann = addHighlight('yellow');
     if (ann) showNoteDialog(ann);
   } else if (act === 'dict') {
-    // 中文查汉典、英文查有道，都是免费网页词典
-    if (/[\u4e00-\u9fff]/.test(text)) openExternal(`https://www.zdic.net/hans/${encodeURIComponent(text.slice(0, 20))}`, '汉典');
-    else openExternal(`https://dict.youdao.com/result?word=${encodeURIComponent(text.slice(0, 40))}&lang=en`, '有道词典');
+    const q = encodeURIComponent(text.slice(0, 40));
+    const eng = settings.dictEngine || 'auto';
+    if (eng === 'youdao' || (eng === 'auto' && !/[\u4e00-\u9fff]/.test(text)))
+      openExternal(`https://dict.youdao.com/result?word=${q}&lang=en`, '有道词典');
+    else if (eng === 'baidu')
+      openExternal(`https://hanyu.baidu.com/s?wd=${q}`, '百度汉语');
+    else openExternal(`https://www.zdic.net/hans/${encodeURIComponent(text.slice(0, 20))}`, '汉典');
   } else if (act === 'translate') {
-    // 百度翻译网页版
-    openExternal(`https://fanyi.baidu.com/#auto/zh/${encodeURIComponent(text.slice(0, 500))}`, '百度翻译');
+    const q = encodeURIComponent(text.slice(0, 500));
+    const eng = settings.translateEngine || 'baidu';
+    if (eng === 'google') openExternal(`https://translate.google.com/?sl=auto&tl=zh-CN&text=${q}&op=translate`, 'Google 翻译');
+    else if (eng === 'bing') openExternal(`https://www.bing.com/translator/?to=zh-Hans&text=${q}`, '必应翻译');
+    else openExternal(`https://fanyi.baidu.com/#auto/zh/${q}`, '百度翻译');
+  } else if (act === 'word') {
+    const word = text.trim().slice(0, 60);
+    let words = [];
+    try { words = JSON.parse(localStorage.getItem('jingpaiWords') || '[]'); } catch {}
+    if (words.some(w => w.word === word)) toast('生词里已经有了');
+    else {
+      words.unshift({ word, bookTitle, at: Date.now() });
+      localStorage.setItem('jingpaiWords', JSON.stringify(words));
+      toast('已收藏到生词');
+    }
+    hideSelMenu();
   } else if (act === 'read') {
     hideSelMenu();
     speakText(text);
@@ -1555,6 +1592,9 @@ shelf = createShelf({
   toast,
   settings,
   persistSettings,
+  appVersion: APP_VERSION,
+  applyAppearance,
+  startTtsAfterOpen: id => { pendingTtsBookId = id; },
   fontName: () => FONTS.find(f => f.id === settings.font)?.name || '思源细黑',
   async setCustomFont(file, name) {
     const fixed = await shelf.saveFont(file, name); // 含 vhea 修正，见 font-fix.js
@@ -1581,6 +1621,7 @@ shelf = createShelf({
   },
 });
 (async () => {
+  applyAppearance();
   if (isNative()) { nativeImmersive(false); onBackButton(() => handleBack()); } // 主页不沉浸，进阅读页才开
   // 本机保存的自备字体优先（天真体）；没有则用原型直供地址
   let hasSavedFont = false;

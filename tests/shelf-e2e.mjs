@@ -327,7 +327,7 @@ await page.evaluate(() => document.querySelector('[data-nav="me"]')?.click());
 await sleep(900);
 const me = await page.evaluate(() => document.querySelector('#shelfScroll').innerText.replace(/\s+/g, ' ').slice(0, 260));
 console.log('我的', me);
-ok(me.includes('8') && me.includes('占用空间') && me.includes('导出') && !me.includes('热力图'), '我的用量+导出，统计不重复', me.slice(0, 120));
+ok(me.includes('8') && me.includes('占用空间') && me.includes('笔记') && me.includes('存储管理') && !me.includes('热力图'), '我的分组列表，统计不重复', me.slice(0, 120));
 await page.screenshot({ path: shot('13-me') });
 
 /* 600 本量级：分页渲染 */

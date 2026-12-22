@@ -802,3 +802,65 @@ input[type=range]{accent-color:#8a7f6a}
 .tts-timer-opts button.on{background:#fff;color:#1c1d22;font-weight:650}
 
 .tts-full [hidden]{display:none!important}
+
+/* 我的页（照 Reeden 分组卡片列表） */
+.me-group{background:#fff;border-radius:18px;margin-top:16px;overflow:hidden;
+  box-shadow:0 6px 20px rgba(60,50,30,.06)}
+.me-group-title{padding:14px 18px 4px;font-size:13px;color:#9a9ea6;font-weight:650}
+.me-item{display:flex;align-items:center;gap:13px;width:100%;text-align:left;
+  padding:15px 18px;font-size:15.5px;color:#23262c;background:none}
+.me-item + .me-item{border-top:1px solid #f2f2f3}
+.me-item.static{cursor:default}
+.me-ic{flex:none;width:26px;height:26px;color:var(--accent,#1c7fe0)}
+.me-ic svg{width:100%;height:100%}
+.me-item-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.me-item-main b{font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.me-item-main span{font-size:12.5px;color:#9a9ea6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.me-chev{color:#c3c7cd;font-size:20px;flex:none}
+.me-check{color:var(--accent,#1c7fe0);font-weight:700;flex:none}
+.me-item input[type=checkbox]{width:22px;height:22px;accent-color:var(--accent,#1c7fe0);flex:none}
+.me-item .chip{flex:none}
+.danger-chip{color:#b03a2e}
+.sub-head{display:flex;align-items:center;justify-content:space-between;
+  padding:calc(14px + env(safe-area-inset-top)) 4px 6px}
+.sub-head h1{font-size:19px;margin:0}
+.sub-head span{width:40px}
+.sub-back{width:40px;height:40px;font-size:30px;line-height:1;color:#333;text-align:left;padding:0}
+.me-form{display:flex;gap:10px;margin-top:16px;align-items:center}
+.me-form input,.me-form select{flex:1;min-width:0;padding:12px 14px;border-radius:12px;
+  border:1px solid rgba(0,0,0,.1);background:#fff;font:inherit;font-size:15px;color:#23262c}
+.me-form select{flex:none}
+.me-note-list{margin-top:14px;display:flex;flex-direction:column;gap:10px}
+.me-note{display:flex;gap:12px;text-align:left;background:#fff;border-radius:16px;
+  padding:15px 16px;box-shadow:0 6px 20px rgba(60,50,30,.06);width:100%}
+.me-note-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+.me-note-main b{font-size:15px;font-weight:550;line-height:1.55;color:#23262c}
+.me-note-text{font-size:13.5px;color:#666;line-height:1.5}
+.accent-row{display:flex;gap:16px;padding:26px 6px 6px;justify-content:center}
+.accent-dot{width:44px;height:44px;border-radius:50%;padding:0;border:3px solid transparent}
+.accent-dot.on{border-color:#fff;box-shadow:0 0 0 2.5px var(--accent,#1c7fe0)}
+.me-themes{padding-top:22px}
+/* 配色生效处 */
+.bottom-capsule button.on{background:var(--accent,#333)}
+.chip.on{background:var(--accent,#333);border-color:var(--accent,#333)}
+.primary-btn{background:var(--accent,#333)}
+/* 深色外观（书架侧页面） */
+html[data-appearance="dark"] .shelf{background:#17181c;color:#e8e8ea}
+html[data-appearance="dark"] .me-group,html[data-appearance="dark"] .me-note{background:#232429}
+html[data-appearance="dark"] .me-item{color:#e8e8ea}
+html[data-appearance="dark"] .me-item + .me-item{border-top-color:#2e2f36}
+html[data-appearance="dark"] .me-note-main b{color:#e8e8ea}
+html[data-appearance="dark"] .me-form input,html[data-appearance="dark"] .me-form select{
+  background:#232429;color:#e8e8ea;border-color:#34353d}
+html[data-appearance="dark"] .sub-back{color:#e8e8ea}
+html[data-appearance="dark"] .bottom-capsule{background:rgba(35,36,41,.9)}
+html[data-appearance="dark"] .bottom-capsule button{color:#a8abb3}
+html[data-appearance="dark"] .bottom-capsule button.on{color:#fff}
+html[data-appearance="dark"] .book-card,html[data-appearance="dark"] .book-row{color:#e8e8ea}
+html[data-appearance="dark"] .bc-title{color:#e8e8ea}
+html[data-appearance="dark"] .search-capsule{background:#232429;color:#a8abb3}
+html[data-appearance="dark"] .shelf-title{color:#e8e8ea}
+html[data-appearance="dark"] .round-btn{background:#232429;color:#e8e8ea}
+html[data-appearance="dark"] .page-head h1,html[data-appearance="dark"] .home-head h1{color:#e8e8ea}
+
+.bottom-capsule button.on,.bottom-capsule button.on .nav-ic{color:#fff}

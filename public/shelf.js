@@ -556,7 +556,7 @@ export function createShelf(ctx) {
       <div class="cat-panel" id="catPanel" hidden>
         <button class="cat-item ${!shelfFilter.top ? 'on' : ''}" data-cat="|">全部<span>${books.length}</span></button>
         <button class="cat-item ${shelfFilter.top === '待确认' ? 'on' : ''}" data-cat="待确认|">待确认<span>${count('待确认')}</span></button>
-        ${Object.entries(CATEGORIES).map(([top, subs]) => `
+        ${Object.entries(allCategories()).map(([top, subs]) => `
           <div class="cat-group">${top}</div>
           <button class="cat-item ${shelfFilter.top === top && !shelfFilter.sub ? 'on' : ''}" data-cat="${top}|">${top}全部<span>${count(top)}</span></button>
           ${subs.map(sub => `<button class="cat-item ${shelfFilter.top === top && shelfFilter.sub === sub ? 'on' : ''}"
@@ -567,7 +567,7 @@ export function createShelf(ctx) {
         搜索 ${books.length} 本书</button>
       ${shelfFilter.top === '待确认' && list.length ? `<div class="batch-bar">
           <span>批量改类</span><select id="pendingBatchCat"><option value="">选分类…</option>
-          ${Object.entries(CATEGORIES).flatMap(([top, subs]) => subs.map(sub =>
+          ${Object.entries(allCategories()).flatMap(([top, subs]) => subs.map(sub =>
             `<option value="${top}|${sub}">${top} / ${sub}</option>`)).join('')}</select>
           <button class="chip on" id="pendingBatchApply">应用到全部 ${list.length} 本</button></div>` : ''}
       ${list.length ? (listState.mode === 'grid'
@@ -670,7 +670,7 @@ export function createShelf(ctx) {
 
   function catOptions(selTop, selSub) {
     return [`<option value="待确认|" ${selTop === '待确认' ? 'selected' : ''}>待确认</option>`]
-      .concat(Object.entries(CATEGORIES).flatMap(([top, subs]) => subs.map(sub =>
+      .concat(Object.entries(allCategories()).flatMap(([top, subs]) => subs.map(sub =>
         `<option value="${top}|${sub}" ${selTop === top && selSub === sub ? 'selected' : ''}>${top} / ${sub}</option>`))).join('');
   }
   /* ---------- 详情页（照 Reeden 参考图量着做） ----------
@@ -1129,7 +1129,7 @@ export function createShelf(ctx) {
         <button class="chip" id="impSelAll">全选</button>
         <button class="chip" id="impSelPending">只选待确认</button>
         <select id="impBatchCat"><option value="">批量改类…</option>
-          ${Object.entries(CATEGORIES).flatMap(([top, subs]) => subs.map(sub =>
+          ${Object.entries(allCategories()).flatMap(([top, subs]) => subs.map(sub =>
             `<option value="${top}|${sub}">${top} / ${sub}</option>`)).join('')}</select>
       </div>
       <div class="preview-list">${shown.map(it => `
@@ -1465,9 +1465,48 @@ export function createShelf(ctx) {
         </div>`).join('') : '<div class="drawer-empty">还没有书</div>'}`);
     root.querySelector('#bsBack').onclick = () => goBack();
   }
+  /* ---------- 我的（照 Reeden 参考分组卡片）：笔记/标签/分类/生词/书单/作者/
+     听书/翻译/词典/外观/配色/阅读主题/字体/存储/关于，全部真生效 ---------- */
+  const lsJson = (k, d) => { try { return JSON.parse(localStorage.getItem(k) || 'null') ?? d; } catch { return d; } };
+  const lsSet = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+  const allCategories = () => {
+    const custom = lsJson('jingpaiCustomCats', {});
+    const out = {};
+    for (const [top, subs] of Object.entries(CATEGORIES)) out[top] = [...subs, ...(custom[top] || [])];
+    return out;
+  };
+  const meBookData = id => lsJson(`jingpaiData:${id}`, {});
+  const allNotes = () => books.flatMap(b => (meBookData(b.id).highlights || [])
+    .map(h => ({ ...h, bookId: b.id, bookTitle: b.title })))
+    .sort((a, b) => (b.at || 0) - (a.at || 0));
+  const meRow = (icon, label, sub, kind) => `
+    <button class="me-item" data-me="${kind}">
+      <span class="me-ic">${icon}</span>
+      <span class="me-item-main"><b>${label}</b>${sub ? `<span>${sub}</span>` : ''}</span>
+      <span class="me-chev">›</span>
+    </button>`;
+  const ME_ICONS = {
+    note: 'M6 3.5h12V21l-6-4.2L6 21Z', tag: 'M4 4h7l9 9-7 7-9-9Z M8 8h.01',
+    cat: 'M4 5h16M4 12h16M4 19h10', word: 'M5 4h14v16H5Z M9 8h6M9 12h6',
+    list: 'M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01',
+    author: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Z M4 21c1.4-3.6 4.4-5.4 8-5.4s6.6 1.8 8 5.4',
+    tts: 'M4 15v-2a8 8 0 0 1 16 0v2 M3 14h4.5v7H3Z M16.5 14H21v7h-4.5Z',
+    trans: 'M4 6h9M8.5 4v2c0 3.5-2.3 6.8-5 8.5M6 9.5c1.2 2.6 3.8 5 6.5 6.2 M13 21l4.5-10L22 21M14.8 17h5.4',
+    dict: 'M5 3.5h13v17H5Z M5 17.5h13 M9 7.5h6',
+    look: 'M12 3a9 9 0 1 0 9 9 M12 3v18 M12 7a5 5 0 0 1 0 10',
+    color: 'M12 3a9 9 0 1 0 0 18c1.4 0 2-1 1.4-2.2-.7-1.4.3-2.8 1.9-2.8H18a3 3 0 0 0 3-3c0-5-4-10-9-10Z',
+    theme: 'M4 6.5C6 5 9 4.5 12 6.5c3-2 6-1.5 8 .0v13c-2-1.5-5-2-8 0-3-2-6-1.5-8 0Z M12 6.5v13',
+    font: 'M5 20 12 4l7 16M7.6 14h8.8',
+    storage: 'M4 7a8 3 0 0 1 16 0v10a8 3 0 0 1-16 0Z M4 7v10 M4 12a8 3 0 0 0 16 0 M20 7v10',
+    about: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z M12 11v6M12 7.5h.01',
+  };
+  const meIcon = k => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${ME_ICONS[k]}"/></svg>`;
   async function viewMe() {
     const totalBytes = fileMetas.reduce((s, f) => s + (f.size || 0), 0);
-    const fontMeta = await idbGet('kv', 'fontMeta').catch(() => null);
+    const notes = allNotes().length;
+    const words = lsJson('jingpaiWords', []).length;
+    const lists = lsJson('jingpaiBooklists', []).length;
+    const authors = new Set(books.map(b => b.author || '佚名')).size;
     shell('me', `
       <div class="page-head"><h1>我的</h1></div>
       <div class="me-stats">
@@ -1475,40 +1514,377 @@ export function createShelf(ctx) {
         <div><b>${fileMetas.length}</b><span>个文件</span></div>
         <div><b>${fmtSize(totalBytes)}</b><span>占用空间</span></div>
       </div>
-      <section class="sh-sec"><h2>字体</h2>
-        <div class="me-row"><span>正文字体</span><span class="bc-sub">${esc(ctx.fontName())}</span></div>
-        <div class="chip-row">
-          <button class="chip" id="meFontUpload">上传自备字体</button>
-          ${fontMeta ? `<button class="chip" id="meFontClear">移除自备字体（${esc(fontMeta.name)}）</button>` : ''}
-        </div>
-        <input type="file" id="meFontFile" accept=".ttf,.otf,.woff,.woff2" hidden>
+      <section class="me-group">
+        ${meRow(meIcon('note'), '笔记', notes ? `${notes} 条划线笔记` : '还没有笔记', 'notes')}
+        ${meRow(meIcon('tag'), '标签管理', '', 'tags')}
+        ${meRow(meIcon('cat'), '分类管理', '', 'cats')}
+        ${meRow(meIcon('word'), '生词管理', words ? `${words} 个生词` : '选字时可收藏生词', 'words')}
+        ${meRow(meIcon('list'), '书单管理', lists ? `${lists} 个书单` : '', 'booklists')}
+        ${meRow(meIcon('author'), '作者管理', `${authors} 位作者`, 'authors')}
       </section>
-      <section class="sh-sec"><h2>数据</h2>
-        <button class="chip" id="meExport">导出书库元数据 JSON</button>
+      <section class="me-group">
+        ${meRow(meIcon('tts'), '听书', '选一本书开始朗读', 'listen')}
+        ${meRow(meIcon('trans'), '翻译引擎', ctx.settings.translateEngineName || '百度翻译', 'translate')}
+        ${meRow(meIcon('dict'), '词典管理', ctx.settings.dictEngineName || '汉典 / 有道', 'dict')}
+      </section>
+      <section class="me-group">
+        ${meRow(meIcon('look'), '应用外观', { light: '浅色', dark: '深色', system: '跟随系统' }[ctx.settings.appearance || 'light'], 'appearance')}
+        ${meRow(meIcon('color'), '主题配色', '', 'accent')}
+        ${meRow(meIcon('theme'), '阅读主题', '', 'readtheme')}
+        ${meRow(meIcon('font'), '字体管理', esc(ctx.fontName()), 'font')}
+      </section>
+      <section class="me-group">
+        ${meRow(meIcon('storage'), '存储管理', fmtSize(totalBytes), 'storage')}
+        ${meRow(meIcon('about'), '关于', `精排阅读 v${ctx.appVersion || ''}`, 'about')}
       </section>`);
-    const fontInput = root.querySelector('#meFontFile');
-    root.querySelector('#meFontUpload').onclick = () => fontInput.click();
-    fontInput.onchange = async () => {
-      const f = fontInput.files[0]; if (!f) return;
-      if (f.size > 30 * 1024 * 1024) return ctx.toast('字体文件超过 30MB');
-      await ctx.setCustomFont(f, f.name.replace(/\.(ttf|otf|woff2?)$/i, ''));
-      ctx.toast('自备字体已保存，只在本机');
-      viewMe();
-    };
-    root.querySelector('#meFontClear')?.addEventListener('click', async () => {
-      await ctx.clearCustomFont();
-      ctx.toast('已移除自备字体');
-      viewMe();
-    });
-    root.querySelector('#meExport').onclick = () => {
-      const data = { exportedAt: new Date().toISOString(),
-        books: books.map(b => ({ ...b, files: filesOf(b.id) })) };
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-      a.download = 'jingpai-library.json';
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-    };
+    root.querySelectorAll('[data-me]').forEach(b => b.onclick = () => show({ name: 'meSub', kind: b.dataset.me }));
+  }
+  function meSubShell(title, inner) {
+    shell('me', `<div class="sub-head"><button class="sub-back" id="meBack" aria-label="返回">‹</button><h1>${title}</h1><span></span></div>${inner}`);
+    root.querySelector('#meBack').onclick = () => goBack();
+  }
+  const bookRowsHtml = list => list.length
+    ? `<div class="book-list">${list.map(bookRow).join('')}</div>`
+    : '<div class="drawer-empty">这里还没有书</div>';
+  async function viewMeSub(kind, arg) {
+    const S = ctx.settings;
+    if (kind === 'notes') {
+      const notes = allNotes();
+      meSubShell('笔记', notes.length ? `<div class="me-note-list">${notes.map((n, i) => `
+        <button class="me-note" data-note="${i}">
+          <span class="hl-dot" style="background:${{ yellow: '#f5d76e', green: '#9fd8a8', blue: '#9ec5f0', pink: '#f2b8c6' }[n.color] || '#f5d76e'}"></span>
+          <span class="me-note-main"><b>${esc(n.text || '')}</b>
+          ${n.note ? `<span class="me-note-text">${esc(n.note)}</span>` : ''}
+          <span class="bc-sub">${esc(n.bookTitle)}${n.chapterTitle ? ' · ' + esc(n.chapterTitle) : ''}</span></span>
+        </button>`).join('')}</div>`
+        : '<div class="drawer-empty">还没有笔记，阅读时长按选字即可划线</div>');
+      root.querySelectorAll('[data-note]').forEach(el => el.onclick = () => {
+        const n = notes[Number(el.dataset.note)];
+        const b = books.find(x => x.id === n.bookId);
+        if (b) openBookFile(b, b.progress?.format, n.section ?? null);
+      });
+    } else if (kind === 'tags') {
+      const tags = [...new Set(books.flatMap(b => b.tags || []))];
+      meSubShell('标签管理', `
+        <div class="me-form"><input id="tagNew" placeholder="新标签名"><button class="chip on" id="tagAdd">添加</button></div>
+        ${tags.length ? `<section class="me-group">${tags.map(t => `
+          <div class="me-item static"><span class="me-item-main"><b>${esc(t)}</b>
+            <span>${books.filter(b => (b.tags || []).includes(t)).length} 本</span></span>
+            <button class="chip" data-tag-books="${esc(t)}">看书</button>
+            <button class="chip" data-tag-assign="${esc(t)}">选书</button>
+            <button class="chip danger-chip" data-tag-del="${esc(t)}">删除</button></div>`).join('')}</section>`
+        : '<div class="drawer-empty">还没有标签，先在上面添加</div>'}`);
+      root.querySelector('#tagAdd').onclick = () => {
+        const t = root.querySelector('#tagNew').value.trim();
+        if (!t) return;
+        if (tags.includes(t)) return ctx.toast('标签已存在');
+        // 空标签先记在本地，选书后落到书上
+        const pending = lsJson('jingpaiPendingTags', []);
+        if (!pending.includes(t)) { pending.push(t); lsSet('jingpaiPendingTags', pending); }
+        ctx.toast('标签已添加，点「选书」给书打上');
+        viewMeSub('tags');
+      };
+      const pending = lsJson('jingpaiPendingTags', []).filter(t => !tags.includes(t));
+      if (pending.length) {
+        const sec = document.createElement('section');
+        sec.className = 'me-group';
+        sec.innerHTML = pending.map(t => `<div class="me-item static"><span class="me-item-main"><b>${esc(t)}</b><span>0 本</span></span>
+          <button class="chip" data-tag-assign="${esc(t)}">选书</button>
+          <button class="chip danger-chip" data-tag-del="${esc(t)}">删除</button></div>`).join('');
+        root.querySelector('#shelfScroll').appendChild(sec);
+      }
+      root.querySelectorAll('[data-tag-books]').forEach(el => el.onclick = () =>
+        show({ name: 'meSub', kind: 'tagBooks', arg: el.dataset.tagBooks }));
+      root.querySelectorAll('[data-tag-assign]').forEach(el => el.onclick = () =>
+        show({ name: 'meSub', kind: 'tagAssign', arg: el.dataset.tagAssign }));
+      root.querySelectorAll('[data-tag-del]').forEach(el => el.onclick = async () => {
+        const t = el.dataset.tagDel;
+        for (const b of books) if ((b.tags || []).includes(t)) { b.tags = b.tags.filter(x => x !== t); await saveBook(b); }
+        lsSet('jingpaiPendingTags', lsJson('jingpaiPendingTags', []).filter(x => x !== t));
+        ctx.toast('标签已删除');
+        viewMeSub('tags');
+      });
+    } else if (kind === 'tagBooks') {
+      meSubShell(`标签 · ${esc(arg)}`, bookRowsHtml(books.filter(b => (b.tags || []).includes(arg))));
+    } else if (kind === 'tagAssign') {
+      meSubShell(`给书打「${esc(arg)}」`, books.length ? `<section class="me-group">${books.map(b => `
+        <label class="me-item static"><span class="me-item-main"><b>${esc(b.title)}</b>
+          <span>${esc(b.author || '佚名')}</span></span>
+          <input type="checkbox" data-tag-book="${b.id}" ${(b.tags || []).includes(arg) ? 'checked' : ''}></label>`).join('')}</section>`
+        : '<div class="drawer-empty">书架还是空的</div>');
+      root.querySelectorAll('[data-tag-book]').forEach(el => el.onchange = async () => {
+        const b = books.find(x => x.id === el.dataset.tagBook);
+        b.tags = b.tags || [];
+        if (el.checked && !b.tags.includes(arg)) b.tags.push(arg);
+        if (!el.checked) b.tags = b.tags.filter(x => x !== arg);
+        await saveBook(b);
+        ctx.toast(el.checked ? '已打上标签' : '已去掉标签');
+      });
+    } else if (kind === 'cats') {
+      const cats = allCategories();
+      const count = (top, sub) => books.filter(b => b.top === top && b.sub === sub).length;
+      meSubShell('分类管理', `
+        ${Object.entries(cats).map(([top, subs]) => `<section class="me-group">
+          <div class="me-group-title">${top}</div>
+          ${subs.map(sub => `<button class="me-item" data-cat-go="${top}|${sub}">
+            <span class="me-item-main"><b>${sub}</b><span>${count(top, sub)} 本</span></span>
+            <span class="me-chev">›</span></button>`).join('')}
+        </section>`).join('')}
+        <section class="me-group"><div class="me-group-title">添加自定义分类</div>
+          <div class="me-form">
+            <select id="catTop">${Object.keys(cats).map(t => `<option>${t}</option>`).join('')}</select>
+            <input id="catNew" placeholder="分类名">
+            <button class="chip on" id="catAdd">添加</button>
+          </div></section>`);
+      root.querySelectorAll('[data-cat-go]').forEach(el => el.onclick = () => {
+        const [top, sub] = el.dataset.catGo.split('|');
+        shelfFilter.top = top; shelfFilter.sub = sub;
+        show({ name: 'shelf' });
+      });
+      root.querySelector('#catAdd').onclick = () => {
+        const top = root.querySelector('#catTop').value;
+        const sub = root.querySelector('#catNew').value.trim();
+        if (!sub) return;
+        if (allCategories()[top].includes(sub)) return ctx.toast('分类已存在');
+        const custom = lsJson('jingpaiCustomCats', {});
+        custom[top] = [...(custom[top] || []), sub];
+        lsSet('jingpaiCustomCats', custom);
+        ctx.toast('分类已添加，详情页可改到这个分类');
+        viewMeSub('cats');
+      };
+    } else if (kind === 'words') {
+      const words = lsJson('jingpaiWords', []);
+      meSubShell('生词管理', words.length ? `<section class="me-group">${words.map((w, i) => `
+        <div class="me-item static"><span class="me-item-main"><b>${esc(w.word)}</b>
+          <span>${esc(w.bookTitle || '')}${w.at ? ' · ' + new Date(w.at).toLocaleDateString('zh-CN') : ''}</span></span>
+          <button class="chip danger-chip" data-word-del="${i}">删除</button></div>`).join('')}</section>`
+        : '<div class="drawer-empty">还没有生词，阅读时选字点「生词」收藏</div>');
+      root.querySelectorAll('[data-word-del]').forEach(el => el.onclick = () => {
+        words.splice(Number(el.dataset.wordDel), 1);
+        lsSet('jingpaiWords', words);
+        viewMeSub('words');
+      });
+    } else if (kind === 'booklists') {
+      const lists = lsJson('jingpaiBooklists', []);
+      meSubShell('书单管理', `
+        <div class="me-form"><input id="listNew" placeholder="新书单名"><button class="chip on" id="listAdd">新建</button></div>
+        ${lists.length ? `<section class="me-group">${lists.map((l, i) => `
+          <div class="me-item static"><span class="me-item-main"><b>${esc(l.name)}</b>
+            <span>${l.bookIds.filter(id => books.some(b => b.id === id)).length} 本</span></span>
+            <button class="chip" data-list-books="${i}">看书</button>
+            <button class="chip" data-list-assign="${i}">选书</button>
+            <button class="chip danger-chip" data-list-del="${i}">删除</button></div>`).join('')}</section>`
+        : '<div class="drawer-empty">还没有书单，先在上面新建</div>'}`);
+      root.querySelector('#listAdd').onclick = () => {
+        const name = root.querySelector('#listNew').value.trim();
+        if (!name) return;
+        lists.push({ id: 'l' + Date.now(), name, bookIds: [] });
+        lsSet('jingpaiBooklists', lists);
+        viewMeSub('booklists');
+      };
+      root.querySelectorAll('[data-list-books]').forEach(el => el.onclick = () =>
+        show({ name: 'meSub', kind: 'listBooks', arg: Number(el.dataset.listBooks) }));
+      root.querySelectorAll('[data-list-assign]').forEach(el => el.onclick = () =>
+        show({ name: 'meSub', kind: 'listAssign', arg: Number(el.dataset.listAssign) }));
+      root.querySelectorAll('[data-list-del]').forEach(el => el.onclick = () => {
+        lists.splice(Number(el.dataset.listDel), 1);
+        lsSet('jingpaiBooklists', lists);
+        viewMeSub('booklists');
+      });
+    } else if (kind === 'listBooks' || kind === 'listAssign') {
+      const lists = lsJson('jingpaiBooklists', []);
+      const l = lists[arg];
+      if (!l) return viewMeSub('booklists');
+      if (kind === 'listBooks') {
+        meSubShell(`书单 · ${esc(l.name)}`,
+          bookRowsHtml(l.bookIds.map(id => books.find(b => b.id === id)).filter(Boolean)));
+      } else {
+        meSubShell(`给「${esc(l.name)}」选书`, books.length ? `<section class="me-group">${books.map(b => `
+          <label class="me-item static"><span class="me-item-main"><b>${esc(b.title)}</b>
+            <span>${esc(b.author || '佚名')}</span></span>
+            <input type="checkbox" data-list-book="${b.id}" ${l.bookIds.includes(b.id) ? 'checked' : ''}></label>`).join('')}</section>`
+          : '<div class="drawer-empty">书架还是空的</div>');
+        root.querySelectorAll('[data-list-book]').forEach(el => el.onchange = () => {
+          if (el.checked && !l.bookIds.includes(el.dataset.listBook)) l.bookIds.push(el.dataset.listBook);
+          if (!el.checked) l.bookIds = l.bookIds.filter(id => id !== el.dataset.listBook);
+          lsSet('jingpaiBooklists', lists);
+          ctx.toast(el.checked ? '已加入书单' : '已移出书单');
+        });
+      }
+    } else if (kind === 'authors') {
+      const map = new Map();
+      for (const b of books) {
+        const a = b.author || '佚名';
+        if (!map.has(a)) map.set(a, []);
+        map.get(a).push(b);
+      }
+      const authors = [...map.entries()].sort((a, b) => b[1].length - a[1].length);
+      meSubShell('作者管理', authors.length ? `<section class="me-group">${authors.map(([a, list]) => `
+        <button class="me-item" data-author="${esc(a)}">
+          <span class="me-item-main"><b>${esc(a)}</b><span>${list.length} 本</span></span>
+          <span class="me-chev">›</span></button>`).join('')}</section>`
+        : '<div class="drawer-empty">书架还是空的</div>');
+      root.querySelectorAll('[data-author]').forEach(el => el.onclick = () =>
+        show({ name: 'meSub', kind: 'authorBooks', arg: el.dataset.author }));
+    } else if (kind === 'authorBooks') {
+      meSubShell(esc(arg), bookRowsHtml(books.filter(b => (b.author || '佚名') === arg)));
+    } else if (kind === 'listen') {
+      const list = [...books].sort((a, b) => readAtOf(b) - readAtOf(a));
+      meSubShell('听书', list.length
+        ? `<div class="drawer-empty" style="padding:18px 0 6px">点一本书，打开就开始朗读</div>${bookRowsHtml(list)}`
+        : '<div class="drawer-empty">书架还是空的</div>');
+      root.querySelectorAll('[data-book]').forEach(el => el.onclick = e => {
+        e.stopPropagation();
+        const b = books.find(x => x.id === el.dataset.book);
+        if (!b) return;
+        ctx.startTtsAfterOpen?.(b.id);
+        openBookFile(b, b.progress?.format);
+      });
+    } else if (kind === 'translate' || kind === 'dict') {
+      const isTr = kind === 'translate';
+      const opts = isTr
+        ? [['baidu', '百度翻译'], ['google', 'Google 翻译'], ['bing', '必应翻译']]
+        : [['auto', '汉典 / 有道（自动）'], ['zdic', '汉典'], ['youdao', '有道词典'], ['baidu', '百度汉语']];
+      const cur = isTr ? (S.translateEngine || 'baidu') : (S.dictEngine || 'auto');
+      meSubShell(isTr ? '翻译引擎' : '词典管理', `<section class="me-group">${opts.map(([v, n]) => `
+        <button class="me-item" data-engine="${v}">
+          <span class="me-item-main"><b>${n}</b></span>
+          ${cur === v ? '<span class="me-check">✓</span>' : ''}</button>`).join('')}</section>
+        <div class="drawer-empty" style="padding-top:14px">阅读时选字点「${isTr ? '翻译' : '词典'}」就用这个</div>`);
+      root.querySelectorAll('[data-engine]').forEach(el => el.onclick = () => {
+        const [v, n] = opts.find(o => o[0] === el.dataset.engine);
+        if (isTr) { S.translateEngine = v; S.translateEngineName = n; }
+        else { S.dictEngine = v; S.dictEngineName = n; }
+        ctx.persistSettings();
+        ctx.toast(`已切换到${n}`);
+        viewMeSub(kind);
+      });
+    } else if (kind === 'appearance') {
+      const cur = S.appearance || 'light';
+      meSubShell('应用外观', `<section class="me-group">${[['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']].map(([v, n]) => `
+        <button class="me-item" data-appearance="${v}">
+          <span class="me-item-main"><b>${n}</b></span>
+          ${cur === v ? '<span class="me-check">✓</span>' : ''}</button>`).join('')}</section>`);
+      root.querySelectorAll('[data-appearance]').forEach(el => el.onclick = () => {
+        S.appearance = el.dataset.appearance;
+        ctx.persistSettings();
+        ctx.applyAppearance?.();
+        viewMeSub('appearance');
+      });
+    } else if (kind === 'accent') {
+      const colors = [['#1c7fe0', '蓝色'], ['#e0533d', '红色'], ['#2e9e6b', '绿色'],
+        ['#8a5cf6', '紫色'], ['#e08a1c', '橙色'], ['#333333', '墨色']];
+      const cur = S.accent || '#1c7fe0';
+      meSubShell('主题配色', `<div class="accent-row">${colors.map(([c, n]) => `
+        <button class="accent-dot ${cur === c ? 'on' : ''}" data-accent="${c}" style="background:${c}" aria-label="${n}"></button>`).join('')}</div>
+        <div class="drawer-empty" style="padding-top:14px">选中状态、按钮等强调色</div>`);
+      root.querySelectorAll('[data-accent]').forEach(el => el.onclick = () => {
+        S.accent = el.dataset.accent;
+        ctx.persistSettings();
+        ctx.applyAppearance?.();
+        viewMeSub('accent');
+      });
+    } else if (kind === 'readtheme') {
+      const themes = [['#e8f0e4', '淡绿'], ['#f7ead0', '淡黄'], ['#ffffff', '纯白'],
+        ['#ececea', '纸白'], ['#f9e8e4', '淡粉'], ['#f3e8d8', '暖纸'], ['#2b2b2b', '深色']];
+      meSubShell('阅读主题', `<div class="theme-cards me-themes">${themes.map(([bg, n]) => `
+        <button class="theme-card" data-readtheme="${bg}" style="background:${bg};color:${bg === '#2b2b2b' ? '#eee' : '#333'}">${n}
+          ${S.bg === bg ? '<i>✓</i>' : ''}</button>`).join('')}</div>
+        <div class="drawer-empty" style="padding-top:14px">阅读页背景色，打开书即生效</div>`);
+      root.querySelectorAll('[data-readtheme]').forEach(el => el.onclick = () => {
+        S.bg = el.dataset.readtheme;
+        S.night = S.bg === '#2b2b2b';
+        ctx.persistSettings();
+        ctx.toast('阅读主题已切换');
+        viewMeSub('readtheme');
+      });
+    } else if (kind === 'font') {
+      const fontMeta = await idbGet('kv', 'fontMeta').catch(() => null);
+      meSubShell('字体管理', `<section class="me-group">
+        <div class="me-item static"><span class="me-item-main"><b>正文字体</b><span>${esc(ctx.fontName())}</span></span></div>
+        <button class="me-item" id="meFontUpload"><span class="me-item-main"><b>上传自备字体</b>
+          <span>天真体等 ttf/otf/woff，只存本机</span></span><span class="me-chev">›</span></button>
+        ${fontMeta ? `<button class="me-item" id="meFontClear"><span class="me-item-main">
+          <b>移除自备字体</b><span>${esc(fontMeta.name)}</span></span><span class="me-chev">›</span></button>` : ''}
+        </section>
+        <input type="file" id="meFontFile" accept=".ttf,.otf,.woff,.woff2" hidden>`);
+      const fontInput = root.querySelector('#meFontFile');
+      root.querySelector('#meFontUpload').onclick = () => fontInput.click();
+      fontInput.onchange = async () => {
+        const f = fontInput.files[0]; if (!f) return;
+        if (f.size > 30 * 1024 * 1024) return ctx.toast('字体文件超过 30MB');
+        await ctx.setCustomFont(f, f.name.replace(/\.(ttf|otf|woff2?)$/i, ''));
+        ctx.toast('自备字体已保存，只在本机');
+        viewMeSub('font');
+      };
+      root.querySelector('#meFontClear')?.addEventListener('click', async () => {
+        await ctx.clearCustomFont();
+        ctx.toast('已移除自备字体');
+        viewMeSub('font');
+      });
+    } else if (kind === 'storage') {
+      const totalBytes = fileMetas.reduce((s, f) => s + (f.size || 0), 0);
+      let estimate = '';
+      try {
+        const e = await navigator.storage?.estimate?.();
+        if (e?.usage) estimate = `浏览器存储已用约 ${fmtSize(e.usage)}`;
+      } catch {}
+      const colorKeys = Object.keys(localStorage).filter(k => k.startsWith('jingpaiCoverColor'));
+      meSubShell('存储管理', `<section class="me-group">
+        <div class="me-item static"><span class="me-item-main"><b>书籍文件</b>
+          <span>${books.length} 本 · ${fileMetas.length} 个文件</span></span><b>${fmtSize(totalBytes)}</b></div>
+        ${estimate ? `<div class="me-item static"><span class="me-item-main"><b>本机存储</b>
+          <span>${estimate}</span></span></div>` : ''}
+        <button class="me-item" id="meClearCache"><span class="me-item-main"><b>清理缓存</b>
+          <span>封面取色缓存 ${colorKeys.length} 条，不删书和进度</span></span><span class="me-chev">›</span></button>
+        <button class="me-item" id="meExport"><span class="me-item-main"><b>导出书库元数据</b>
+          <span>JSON 备份书目信息</span></span><span class="me-chev">›</span></button>
+        </section>`);
+      root.querySelector('#meClearCache').onclick = () => {
+        for (const k of Object.keys(localStorage)) {
+          if (k.startsWith('jingpaiCoverColor')) localStorage.removeItem(k);
+        }
+        colorCache.clear();
+        ctx.toast('缓存已清理');
+        viewMeSub('storage');
+      };
+      root.querySelector('#meExport').onclick = () => {
+        const data = { exportedAt: new Date().toISOString(),
+          books: books.map(b => { const { _coverUrl, _fileSize, ...rest } = b;
+            return { ...rest, files: filesOf(b.id) }; }) };
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+        a.download = 'jingpai-library.json';
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+      };
+    } else if (kind === 'about') {
+      meSubShell('关于', `<section class="me-group">
+        <div class="me-item static"><span class="me-item-main"><b>精排阅读</b>
+          <span>版本 v${ctx.appVersion || ''} · 保留 EPUB 精排样式的本地阅读器</span></span></div>
+        <button class="me-item" id="meCheckUpdate"><span class="me-item-main"><b>检查更新</b>
+          <span id="meUpdateSub">从 GitHub 仓库查最新版</span></span><span class="me-chev">›</span></button>
+        </section>`);
+      root.querySelector('#meCheckUpdate').onclick = async () => {
+        const sub = root.querySelector('#meUpdateSub');
+        sub.textContent = '正在检查…';
+        try {
+          const r = await fetch('https://api.github.com/repos/aaa0820/jingpai-reader/releases/latest',
+            { headers: { accept: 'application/vnd.github+json' } });
+          if (!r.ok) throw new Error(r.status);
+          const rel = await r.json();
+          const m = (rel.name || '').match(/v?(\d+\.\d+\.\d+)/) ||
+            (rel.assets?.[0]?.name || '').match(/v(\d+\.\d+\.\d+)/);
+          const latest = m?.[1];
+          if (!latest) sub.textContent = '没查到版本号，去仓库 Releases 看看';
+          else if (latest === ctx.appVersion) sub.textContent = `已是最新版 v${latest}`;
+          else sub.textContent = `有新版 v${latest}，去仓库 Releases 下载覆盖安装`;
+        } catch {
+          sub.textContent = '检查失败（没联网或被限流），稍后再试';
+        }
+      };
+    }
+    observeCovers(root);
   }
 
   // 界面返回钮与系统返回键共用：先关菜单/面板，再按栈返回，首页返回 'exit' 交上层双击退出
@@ -1544,6 +1920,7 @@ export function createShelf(ctx) {
     else if (v.name === 'detail') viewDetail(v.id);
     else if (v.name === 'import') viewImport();
     else if (v.name === 'me') viewMe();
+    else if (v.name === 'meSub') viewMeSub(v.kind, v.arg);
   }
 
   return {
