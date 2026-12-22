@@ -143,10 +143,28 @@ function cleanupReader() {
   syncVolumeKeys();
   textReader = null;
 }
+// 沉浸只在阅读页：主页保留状态栏/导航栏，进阅读开、回书架关。
+// 开沉浸后等视口 resize 稳定再排版，避免分页按旧高度算完又跳版；
+// 阅读外壳先渲染盖住书架，系统栏消失时只见阅读背景，不闪书架。
+async function enterReaderImmersive() {
+  if (!isNative()) return;
+  const before = innerHeight;
+  const resized = new Promise(r => {
+    const t = setTimeout(r, 400);
+    addEventListener('resize', function h() {
+      if (innerHeight !== before) { clearTimeout(t); removeEventListener('resize', h); r(); }
+    });
+  });
+  await nativeImmersive(true);
+  await resized;
+  await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+}
 async function showShelf() {
   cleanupReader();
   currentBook = null;
   if (shelf) { await shelf.refresh(); shelf.show({ name: 'home' }); }
+  // 书架先盖住阅读页再恢复系统栏，视口收缩只影响书架自身安全区内边距
+  if (isNative()) nativeImmersive(false);
 }
 const showOpenScreen = showShelf;
 
@@ -192,6 +210,7 @@ async function openBook(buffer, fallbackTitle = '', opts = {}) {
   seek.oninput = () => { $('#rPct').textContent = Math.round(seek.value / 10) + '%'; };
   seek.onchange = () => reader?.gotoFraction(seek.value / 1000);
 
+  await enterReaderImmersive();
   const progressKey = currentBook?.id ? `jingpaiProgress:${currentBook.id}:${currentBook.format}` : 'jingpaiProgress';
   const saved = JSON.parse(localStorage.getItem(progressKey) || 'null');
   try {
@@ -1119,6 +1138,7 @@ async function openTextBook(buffer, book, format) {
   currentBook = { id: book.id, title: book.title, format };
   bookTitle = book.title;
   readerShell(book.title);
+  await enterReaderImmersive();
   const saved = JSON.parse(localStorage.getItem(`jingpaiProgress:${book.id}:${format}`) || 'null');
   try {
     if (format === 'txt') {
@@ -1207,7 +1227,7 @@ shelf = createShelf({
   },
 });
 (async () => {
-  if (isNative()) nativeImmersive();
+  if (isNative()) nativeImmersive(false); // 主页不沉浸，进阅读页才开
   // 本机保存的自备字体优先（天真体）；没有则用原型直供地址
   let hasSavedFont = false;
   try {

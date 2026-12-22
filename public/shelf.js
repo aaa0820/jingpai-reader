@@ -254,7 +254,7 @@ export function createShelf(ctx) {
   async function coverColor(book) {
     if (!book?.hasCover) return null;
     if (colorCache.has(book.id)) return colorCache.get(book.id);
-    const saved = localStorage.getItem('jingpaiCoverColor:' + book.id);
+    const saved = localStorage.getItem('jingpaiCoverColor2:' + book.id);
     if (saved) { colorCache.set(book.id, saved); return saved; }
     try {
       const blob = await idbGet('covers', book.id);
@@ -270,9 +270,13 @@ export function createShelf(ctx) {
         const weight = 0.25 + (mx - mn) / 255; // 饱和色权重高，灰白少掺
         r += R * weight; gg += G * weight; bb += B * weight; w += weight;
       }
-      const col = `rgb(${Math.round(r / w)},${Math.round(gg / w)},${Math.round(bb / w)})`;
+      // 提饱和：平均色容易发灰，绕灰度放大 1.45 倍让背景取色明显
+      let [R, G, B] = [r / w, gg / w, bb / w];
+      const gray = 0.299 * R + 0.587 * G + 0.114 * B;
+      const boost = v => Math.max(0, Math.min(255, Math.round(gray + (v - gray) * 1.45)));
+      const col = `rgb(${boost(R)},${boost(G)},${boost(B)})`;
       colorCache.set(book.id, col);
-      localStorage.setItem('jingpaiCoverColor:' + book.id, col);
+      localStorage.setItem('jingpaiCoverColor2:' + book.id, col);
       return col;
     } catch { return null; }
   }
@@ -320,7 +324,7 @@ export function createShelf(ctx) {
     await idbDel('covers', book.id);
     await idbDel('books', book.id);
     localStorage.removeItem(`jingpaiData:${book.id}`);
-    localStorage.removeItem('jingpaiCoverColor:' + book.id);
+    localStorage.removeItem('jingpaiCoverColor2:' + book.id);
     for (const f of files) localStorage.removeItem(`jingpaiProgress:${book.id}:${f.format}`);
     coverUrls.delete(book.id); colorCache.delete(book.id);
     await reload();
@@ -394,32 +398,28 @@ export function createShelf(ctx) {
       <div class="home-hero" id="homeHero">
         <div class="home-head"><h1>书架</h1>
           <span class="home-head-btns">
-            <button class="round-btn" id="homeSearch" aria-label="搜索">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg></button>
             <span class="plus-capsule"><button id="homeImport" aria-label="导入">＋</button>
               <button id="homeMore" aria-label="更多">···</button></span>
           </span></div>
         <div class="hero-track" id="heroTrack">${hero.map(b => `
           <div class="hero-slide" data-hero="${b.id}">
-            <button class="hero-cover-wrap" data-book="${b.id}">${coverHtml(b, 'hero')}</button>
+            <div class="hero-cover-box">
+              <button class="hero-cover-wrap" data-book="${b.id}">${coverHtml(b, 'hero')}</button>
+              <button class="round-btn hero-more" data-more="${b.id}" aria-label="更多">···</button>
+            </div>
             <div class="hero-title">${esc(b.title)}</div>
             <div class="hero-sub">${esc(b.author || '佚名')} · 已读 ${progressText(b) === '未读过' ? '0%' : progressText(b)}</div>
             <div class="hero-btns">
               <button class="continue-btn" data-read="${b.id}">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6c-1.8-1.5-4.2-2-8-2v14c3.8 0 6.2.5 8 2 1.8-1.5 4.2-2 8-2V4c-3.8 0-6.2.5-8 2Z"/><path d="M12 6v14"/></svg>
                 ${b.progress?.percent ? '继续阅读' : '开始阅读'}</button>
-              <button class="round-btn hero-more" data-more="${b.id}" aria-label="更多">···</button>
             </div>
           </div>`).join('')}
         </div>
         <div class="hero-dots">${hero.map((_, i) => `<i class="${i === heroIndex ? 'on' : ''}"></i>`).join('')}</div>
       </div>
-      <button class="all-books-entry" id="allBooksEntry">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 20V6"/><path d="M10 20V4"/><path d="M15.5 20l2.2-13"/><path d="M3.5 20h17"/></svg>
-        全部藏书 <span>${books.length}</span> <i>∧</i></button>
       ${pending ? `<button class="pending-banner" id="pendingEntry">待确认 ${pending} 本，点这里批量改类 ›</button>` : ''}
     `, { cls: 'home-page' });
-    root.querySelector('#homeSearch').onclick = () => show({ name: 'search' });
     root.querySelector('#homeImport').onclick = () => startImport('file');
     root.querySelector('#homeMore').onclick = () => openSheet(`
       <button class="sheet-item" data-act="file">导入文件</button>
@@ -433,10 +433,6 @@ export function createShelf(ctx) {
       const b = books.find(x => x.id === btn.dataset.read);
       if (b) openBookFile(b, b.progress?.format);
     });
-    root.querySelector('#allBooksEntry').onclick = () => {
-      shelfFilter.top = ''; shelfFilter.sub = '';
-      show({ name: 'shelf' });
-    };
     root.querySelector('#pendingEntry')?.addEventListener('click', () => {
       shelfFilter.top = '待确认'; shelfFilter.sub = '';
       show({ name: 'shelf' });

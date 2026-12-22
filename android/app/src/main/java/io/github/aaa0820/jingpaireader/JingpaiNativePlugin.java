@@ -293,21 +293,36 @@ public class JingpaiNativePlugin extends Plugin {
 
     @PluginMethod
     public void setImmersive(PluginCall call) {
+        // 主页不沉浸（保留状态栏/导航栏），进阅读页才全屏，退出恢复。
+        boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
         getActivity().runOnUiThread(() -> {
+            android.view.Window window = getActivity().getWindow();
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                WindowInsetsController controller =
-                        getActivity().getWindow().getInsetsController();
+                WindowInsetsController controller = window.getInsetsController();
                 if (controller != null) {
                     controller.setSystemBarsBehavior(
                             WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-                    controller.hide(WindowInsets.Type.systemBars());
+                    if (on) controller.hide(WindowInsets.Type.systemBars());
+                    else controller.show(WindowInsets.Type.systemBars());
                 }
+            } else {
+                // Android 10 及以下：旧 systemUiVisibility 沉浸开关
+                android.view.View decor = window.getDecorView();
+                int flags = decor.getSystemUiVisibility();
+                int immersive = android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+                decor.setSystemUiVisibility(on ? flags | immersive : flags & ~immersive);
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                WindowManager.LayoutParams lp = getActivity().getWindow().getAttributes();
-                lp.layoutInDisplayCutoutMode =
-                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
-                getActivity().getWindow().setAttributes(lp);
+                WindowManager.LayoutParams lp = window.getAttributes();
+                lp.layoutInDisplayCutoutMode = on
+                        ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
+                window.setAttributes(lp);
             }
         });
         call.resolve();

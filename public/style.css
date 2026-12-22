@@ -353,8 +353,9 @@ input[type=range]{accent-color:#8a7f6a}
 /* 首页（见山式） */
 .home-page .shelf-scroll{padding:0 0 150px}
 .home-hero{--hero-color:#e8c9d4;padding:calc(16px + env(safe-area-inset-top)) 0 6px;
-  background:linear-gradient(180deg,color-mix(in srgb,var(--hero-color) 42%,#fff) 0%,
-    color-mix(in srgb,var(--hero-color) 18%,#fff) 46%,#f4f4f6 92%);
+  background:linear-gradient(180deg,color-mix(in srgb,var(--hero-color) 76%,#fff) 0%,
+    color-mix(in srgb,var(--hero-color) 54%,#fff) 40%,
+    color-mix(in srgb,var(--hero-color) 24%,#fff) 72%,#f4f4f6 100%);
   transition:background .45s ease}
 .home-head{display:flex;align-items:center;justify-content:space-between;padding:2px 18px 4px}
 .home-head h1{margin:0;font-size:27px;font-weight:750}
@@ -374,19 +375,23 @@ input[type=range]{accent-color:#8a7f6a}
 .hero-track::-webkit-scrollbar{display:none}
 .hero-slide{flex:0 0 100%;scroll-snap-align:center;display:flex;flex-direction:column;
   align-items:center;padding:clamp(80px,14.8dvh,128px) 24px 4px;text-align:center}
-.hero-cover-wrap{padding:0}
-.cover.hero{width:min(202px,54vw);border-radius:7px;
-  box-shadow:0 22px 44px rgba(40,35,45,.30),0 4px 12px rgba(40,35,45,.18)}
+.hero-cover-wrap{padding:0;transform:none}
+/* 首页大封面完全摆正：无旋转/透视，去掉书脊渐变避免看起来歪，阴影左右对称 */
+.cover.hero{width:min(202px,54vw);border-radius:7px;transform:none;
+  box-shadow:0 18px 36px rgba(40,35,45,.26),0 4px 12px rgba(40,35,45,.16)}
+.cover.hero .spine{display:none}
+.cover.hero img{transform:none}
 .cover.hero .ct{font-size:19px}
 .hero-title{margin-top:22px;font-size:23px;font-weight:750;color:#191b1f;max-width:100%;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .hero-sub{margin-top:6px;font-size:13.5px;color:#8b8f97}
-.hero-btns{display:flex;align-items:center;gap:12px;margin-top:18px}
+.hero-btns{position:relative;width:100%;display:flex;align-items:center;justify-content:center;margin-top:18px}
 .continue-btn{display:flex;align-items:center;gap:8px;background:rgba(255,255,255,.92);
   border:1px solid rgba(0,0,0,.05);border-radius:999px;padding:13px 30px;
   font-size:15.5px;font-weight:650;color:#23262c;box-shadow:0 8px 22px rgba(40,45,60,.10)}
 .continue-btn svg{width:19px;height:19px}
-.hero-more{width:46px;height:46px;font-weight:700}
+.hero-cover-box{position:relative}
+.hero-more{position:absolute;right:-18px;top:-14px;width:42px;height:42px;font-weight:700;z-index:3}
 .hero-dots{display:flex;justify-content:center;gap:6px;padding:16px 0 2px}
 .hero-dots i{width:6px;height:6px;border-radius:99px;background:rgba(0,0,0,.22);transition:all .25s}
 .hero-dots i.on{width:18px;background:#3c3f45}

@@ -115,7 +115,7 @@ const home = await page.evaluate(() => ({
 }));
 console.log('首页', JSON.stringify(home));
 ok(home.bottom === 4 && home.nav.join() === '首页,书架,统计,我的', '底栏四项毛玻璃胶囊', home.nav.join());
-ok(home.hero >= 1 && home.heroCover && home.allBooks, '首页大封面横滑+全部藏书入口', home.text.slice(0, 80));
+ok(home.hero >= 1 && home.heroCover && !home.allBooks, '首页大封面横滑（无全部藏书行，看全部走底栏书架）', home.text.slice(0, 80));
 await page.screenshot({ path: shot('13-home-added') });
 
 /* 书架页（Reeden 式网格）+ 分类下拉 */

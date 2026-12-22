@@ -40,8 +40,10 @@ export async function nativeKeepAwake(on) {
   await p.setKeepAwake({ on: !!on });
   return true;
 }
-export function nativeImmersive() {
-  safe(() => plugin()?.setImmersive({ on: true }));
+export function nativeImmersive(on = true) {
+  const p = plugin();
+  if (!p) return Promise.resolve(false);
+  return p.setImmersive({ on: !!on }).then(() => true).catch(() => false);
 }
 export function onVolumeKey(cb) {
   safe(() => plugin()?.addListener('volumeKey', e => cb(e.direction)));
