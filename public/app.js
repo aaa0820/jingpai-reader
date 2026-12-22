@@ -169,6 +169,8 @@ async function enterReaderImmersive() {
 let lastExitPress = 0;
 async function handleBack() {
   if (reader || textReader) {
+    const zoom = document.querySelector('#epubZoom,#epubPopup');
+    if (zoom) { zoom.remove(); return 'zoom'; }
     const panel = document.querySelector('.toc,.search-wrap,.set-wrap,.note-wrap,.sel-menu,.tts-panel');
     if (panel) { panel.remove(); return 'panel'; }
     if ($('#reader')?.classList.contains('menu-open')) { toggleMenu(false); return 'menu'; }

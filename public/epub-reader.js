@@ -964,6 +964,20 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       const a = e.target.closest?.('a[href]');
       const img = e.target.closest?.('img');
       const svg = e.target.closest?.('svg');
+      // 图片被链接包着时点按是看图，不是跳链接
+      if (img) {
+        e.preventDefault();
+        // srcset 里挑最大的一张（原图），别拿缩略图拉大
+        let src = img.currentSrc || img.src;
+        const cands = (img.getAttribute('srcset') || '').split(',')
+          .map(x => x.trim().split(/\s+/)).filter(x => x[0]);
+        if (cands.length > 1) {
+          cands.sort((x, y) => (parseFloat(y[1]) || 0) - (parseFloat(x[1]) || 0));
+          if (/^(blob:|data:)/.test(cands[0][0])) src = cands[0][0];
+        }
+        zoomImage(src, img.alt || '');
+        return;
+      }
       if (a) {
         const href = a.getAttribute('href') || '';
         if (/^https?:/i.test(href)) { e.preventDefault(); window.open(href, '_blank', 'noopener'); return; }
@@ -974,9 +988,13 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         await followLink(href, isNote);
         return;
       }
-      if (img) { e.preventDefault(); zoomImage(img.currentSrc || img.src, img.alt || ''); return; }
       if (svg && svg.querySelector('image')) {
         e.preventDefault();
+        // 直接取 SVG 里嵌的原图地址；序列化整个 SVG 当 <img> 时外部 blob 资源加载不了，
+        // 只剩占位/空白被拉满屏（马赛克）
+        const inner = svg.querySelector('image');
+        const href = inner.getAttribute('href') || inner.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href') || '';
+        if (/^(blob:|data:)/.test(href)) { zoomImage(href, ''); return; }
         const blob = new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' });
         zoomImage(URL.createObjectURL(blob), '');
         return;
@@ -1066,7 +1084,12 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         <button class="icon-btn" data-z="close">✕</button></div>
       <div class="epub-zoom-stage"><img alt=""></div>`;
     const img = wrap.querySelector('img');
-    img.src = src; img.alt = alt;
+    img.alt = alt;
+    // 小图不拉大成马赛克：显示宽度不超过原图宽；加载失败明确提示不留空白占位
+    img.onload = () => { if (img.naturalWidth) img.style.width = `min(100%, ${img.naturalWidth}px)`; };
+    img.onerror = () => { wrap.querySelector('.epub-zoom-stage').innerHTML =
+      '<div style="color:#ccc;font-size:15px">这张图读不出来</div>'; };
+    img.src = src;
     let scale = 1, tx = 0, ty = 0;
     const apply = () => { img.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`; };
     wrap.querySelector('[data-z="close"]').onclick = closeZoom;

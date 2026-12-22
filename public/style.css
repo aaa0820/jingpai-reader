@@ -109,10 +109,10 @@ input[type=range]{accent-color:#8a7f6a}
 .epub-popup-body{overflow-y:auto}
 .icon-btn{font-size:16px;padding:6px 10px;color:#666}
 .epub-zoom-wrap{position:fixed;inset:0;z-index:32;background:rgba(10,10,12,.94);display:flex;flex-direction:column}
-.epub-zoom-bar{display:flex;gap:8px;justify-content:flex-end;padding:12px}
+.epub-zoom-bar{display:flex;gap:8px;justify-content:flex-end;padding:calc(12px + env(safe-area-inset-top)) 12px 12px}
 .epub-zoom-bar .icon-btn{background:rgba(255,255,255,.16);color:#fff;border-radius:999px}
 .epub-zoom-stage{flex:1;display:flex;align-items:center;justify-content:center;overflow:hidden;touch-action:none}
-.epub-zoom-stage img{max-width:100%;max-height:100%;object-fit:contain;user-select:none;-webkit-user-drag:none}
+.epub-zoom-stage img{max-width:100%;max-height:100%;object-fit:contain;user-select:none;-webkit-user-drag:none;background:#fff}
 
 /* 翻页动画层（仿真卷页/滑动/覆盖）：克隆页分层裁切，页眉页脚随页一起卷；
    真页眉页脚卷页时隐藏，克隆里带一份。覆盖层不吃手势，手势在 iframe 内。 */
