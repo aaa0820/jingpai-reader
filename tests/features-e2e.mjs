@@ -266,7 +266,9 @@ async function selectText(page, needle) {
     await page.click('#ttsPlay'); // 暂停
     await sleep(400);
     ok(await page.evaluate(() => window.__jingpai.tts.state) === 'paused', '朗读暂停');
-    // 语速调节
+    // 语速调节（语速入口打开滑杆）
+    await page.click('#ttsRateBtn');
+    await sleep(300);
     await page.evaluate(() => {
       const el = document.querySelector('#ttsRate');
       el.value = '1.5'; el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -276,7 +278,7 @@ async function selectText(page, needle) {
     await page.click('#ttsStop');
     await sleep(400);
     ok(await page.evaluate(() => window.__jingpai.tts.state) === 'idle', '朗读停止');
-    await page.evaluate(() => document.querySelector('.tts-panel')?.remove());
+    await page.evaluate(() => { document.querySelector('.tts-panel')?.remove(); document.querySelector('.tts-mini')?.remove(); });
 
     /* 设置：亮度/夜间/常亮/自动/音量键 */
     await page.evaluate(() => window.__jingpai.showSettings('main'));

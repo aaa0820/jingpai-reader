@@ -141,7 +141,7 @@ function cleanupReader() {
   stopTts(true);
   wakeSentinel?.release?.().catch(() => {}); wakeSentinel = null;
   saveBookData();
-  document.querySelectorAll('.toc,.search-wrap,.sel-menu,.note-wrap,.tts-panel,.set-wrap').forEach(el => el.remove());
+  document.querySelectorAll('.toc,.search-wrap,.sel-menu,.note-wrap,.tts-panel,.tts-mini,.set-wrap').forEach(el => el.remove());
   reader?.destroy(); reader = null; loc = null;
   syncVolumeKeys();
   textReader = null;
@@ -170,7 +170,8 @@ async function handleBack() {
   if (reader || textReader) {
     const zoom = document.querySelector('#epubZoom,#epubPopup');
     if (zoom) { zoom.remove(); return 'zoom'; }
-    const panel = document.querySelector('.toc,.search-wrap,.set-wrap,.note-wrap,.sel-menu,.tts-panel');
+    if (document.querySelector('.tts-full')) { collapseTts(); return 'tts'; }
+    const panel = document.querySelector('.toc,.search-wrap,.set-wrap,.note-wrap,.sel-menu');
     if (panel) { panel.remove(); return 'panel'; }
     if ($('#reader')?.classList.contains('menu-open')) { toggleMenu(false); return 'menu'; }
     await saveProgress();
@@ -221,8 +222,8 @@ function readerChromeHtml() {
     <div class="reader-body" id="rBody"><div class="boot">正在打开…</div></div>
     <div class="reader-header hide" id="rHeader"></div>
     <div class="reader-status"><span id="rClock"></span><span id="rPage"></span></div>
-    <button class="tts-fab" id="rTts" aria-label="朗读">${RICONS.headphone}</button>
     <div class="reader-foot">
+      <button class="tts-fab" id="rTts" aria-label="朗读">${RICONS.headphone}</button>
       <div class="r-stats4">
         <div><b id="rStatDur">0 秒</b><span>阅读时长</span></div>
         <div><b id="rStatPct">0%</b><span>阅读进度</span></div>
@@ -775,7 +776,7 @@ function selAction(act) {
 }
 
 /* ---------- 朗读（Web Speech 系统语音，不挑发音人，语速默认跟随系统=1） ---------- */
-const tts = { state: 'idle', sentences: [], idx: 0, chapterSection: -1 };
+const tts = { state: 'idle', sentences: [], idx: 0, chapterSection: -1, tab: 'focus', timerMin: 0, timerEnd: 0, timerId: 0, timerTick: 0 };
 function speakText(text) {
   if (isNative()) { nativeTtsSpeak(text, settings.ttsRate || 1, null,
     m => toast('朗读出错：' + m)); return; }
@@ -786,53 +787,229 @@ function speakText(text) {
   u.rate = settings.ttsRate || 1;
   speechSynthesis.speak(u);
 }
+/* 朗读界面（照 Reeden 参考）：阅读页当前句下划线高亮 + 左下悬浮迷你播放器
+   （圆形封面/暂停/关闭，点封面进全屏）；全屏专注页封面取色背景、专注/文稿分段，
+   原文回阅读页，语速可调，定时关闭，上下句，文稿跟读高亮。
+   多角色/发音人按用户规矩不做：声音只用系统默认。 */
+const TICONS = {
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5Z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1.2"/><rect x="14" y="5" width="4" height="14" rx="1.2"/></svg>',
+  prev: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2.4v14H6Z"/><path d="M20 5.5v13L9.5 12Z"/></svg>',
+  next: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M15.6 5H18v14h-2.4Z"/><path d="M4 5.5v13L14.5 12Z"/></svg>',
+  toc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M9 6h11M9 12h11M9 18h11"/><circle cx="4.5" cy="6" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><circle cx="4.5" cy="18" r="1" fill="currentColor"/></svg>',
+  timer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="13" r="7.5"/><path d="M12 9.5V13l2.5 1.6M9.5 2.8h5"/></svg>',
+  chevD: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 9 7 7 7-7"/></svg>',
+  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+  gear: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg>',
+};
+const ttsCoverUrl = () => currentBook?.coverUrl || '';
+let ttsBgCache = { url: '', color: '' };
+async function ttsBgColor() {
+  const url = ttsCoverUrl();
+  if (!url) return '#3a3f4a';
+  if (ttsBgCache.url === url) return ttsBgCache.color;
+  try {
+    const img = new Image(); img.src = url; await img.decode();
+    const c = document.createElement('canvas'); c.width = 24; c.height = 32;
+    const g = c.getContext('2d'); g.drawImage(img, 0, 0, 24, 32);
+    const d = g.getImageData(0, 0, 24, 32).data;
+    let r = 0, gg = 0, b = 0, w = 0;
+    for (let i = 0; i < d.length; i += 4) {
+      const [R, G, B] = [d[i], d[i + 1], d[i + 2]];
+      const weight = 0.25 + (Math.max(R, G, B) - Math.min(R, G, B)) / 255;
+      r += R * weight; gg += G * weight; b += B * weight; w += weight;
+    }
+    // 提饱和再压暗，作专注页背景（参考图深红底）
+    let [R, G, B] = [r / w, gg / w, b / w];
+    const gray = 0.299 * R + 0.587 * G + 0.114 * B;
+    const f = v => Math.max(0, Math.min(255, Math.round((gray + (v - gray) * 1.5) * 0.62)));
+    ttsBgCache = { url, color: `rgb(${f(R)},${f(G)},${f(B)})` };
+  } catch { ttsBgCache = { url, color: '#3a3f4a' }; }
+  return ttsBgCache.color;
+}
+function loadTtsSentences() {
+  if (!reader) return false;
+  if (tts.chapterSection !== reader.sectionIndex || !tts.sentences.length) {
+    tts.sentences = reader.chapterSentences();
+    tts.chapterSection = reader.sectionIndex;
+    tts.idx = Math.min(tts.idx, Math.max(0, tts.sentences.length - 1));
+  }
+  return tts.sentences.length > 0;
+}
+function ensureTtsMini() {
+  let mini = document.querySelector('.tts-mini');
+  if (mini) return mini;
+  mini = document.createElement('div');
+  mini.className = 'tts-mini';
+  mini.innerHTML = `
+    <button class="tts-mini-cover" id="ttsMiniOpen" aria-label="打开朗读页">${ttsCoverUrl() ? `<img src="${ttsCoverUrl()}" alt="">` : esc((bookTitle || '书').slice(0, 1))}</button>
+    <button class="tts-mini-btn" id="ttsMiniPlay" aria-label="播放/暂停">${TICONS.pause}</button>
+    <button class="tts-mini-btn small" id="ttsMiniClose" aria-label="关闭朗读">${TICONS.close}</button>`;
+  document.body.appendChild(mini);
+  mini.querySelector('#ttsMiniOpen').onclick = () => openTtsFull(tts.tab || 'focus');
+  mini.querySelector('#ttsMiniPlay').onclick = toggleTtsPlay;
+  mini.querySelector('#ttsMiniClose').onclick = () => { stopTts(); };
+  return mini;
+}
+function toggleTtsPlay() {
+  if (tts.state === 'playing') pauseTts();
+  else if (tts.state === 'paused') resumeTts();
+  else startTts();
+}
 function toggleTtsPanel() {
-  if (document.querySelector('.tts-panel')) { stopTts(); document.querySelector('.tts-panel').remove(); return; }
+  if (document.querySelector('.tts-full')) { collapseTts(); return; }
+  openTtsFull('focus');
+}
+function collapseTts() { // 收起/原文：回阅读页，朗读继续，迷你播放器悬浮
+  document.querySelector('.tts-full')?.remove();
+  updateTtsPanel();
+}
+function closeTtsAll() { stopTts(); document.querySelector('.tts-full')?.remove(); updateTtsPanel(); }
+async function openTtsFull(tab = 'focus') {
+  if (!reader) { toast('这种格式暂不支持朗读'); return; }
   toggleMenu(false);
-  const panel = document.createElement('div');
-  panel.className = 'tts-panel';
-  panel.innerHTML = `
-    <div class="tts-head"><span id="ttsTitle">朗读 · ${esc(loc?.chapterTitle || '')}</span>
-      <button class="icon-btn" id="ttsClose">✕</button></div>
-    <div class="tts-sentence" id="ttsSentence">点播放从本章开头读</div>
-    <div class="tts-controls">
-      <button id="ttsPrev" aria-label="上一句">⏮</button>
-      <button id="ttsPlay" class="tts-play" aria-label="播放/暂停">▶</button>
-      <button id="ttsStop" aria-label="停止">⏹</button>
-      <button id="ttsNext" aria-label="下一句">⏭</button>
+  loadTtsSentences();
+  tts.tab = tab;
+  document.querySelector('.tts-full')?.remove();
+  const el = document.createElement('div');
+  el.className = 'tts-full tts-panel';
+  const cover = ttsCoverUrl();
+  el.innerHTML = `
+    <div class="tts-full-top">
+      <button class="tts-top-btn" id="ttsCollapse" aria-label="收起">${TICONS.chevD}</button>
+      <div class="tts-seg">
+        <button data-ttab="focus" class="${tab === 'focus' ? 'on' : ''}">专注</button>
+        <button data-ttab="script" class="${tab === 'script' ? 'on' : ''}">文稿</button>
+      </div>
+      <button class="tts-top-btn" id="ttsStop" aria-label="关闭朗读">${TICONS.close}</button>
     </div>
-    <div class="set-row"><span class="lab">语速</span>
+    <div class="tts-focus" ${tab !== 'focus' ? 'hidden' : ''}>
+      <div class="tts-cover">${cover ? `<img src="${cover}" alt="">` : `<span>${esc(bookTitle || '书')}</span>`}</div>
+      <div class="tts-book">${esc(bookTitle || '')}</div>
+      <div class="tts-chapter" id="ttsTitle">${esc(loc?.chapterTitle || '')}</div>
+      <div class="tts-sentence" id="ttsSentence">${esc(tts.sentences[tts.idx] || '点播放从本章开头读')}</div>
+    </div>
+    <div class="tts-script" ${tab !== 'script' ? 'hidden' : ''}>
+      ${tts.sentences.map((s, i) => `<p data-tsent="${i}" class="${i === tts.idx ? 'on' : ''}">${esc(s)}</p>`).join('') || '<p>本章没有可读的文字</p>'}
+    </div>
+    <div class="tts-opts">
+      <button id="ttsOriginal">原文</button>
+      <button id="ttsRateBtn">语速 ${(settings.ttsRate || 1).toFixed(1)}x</button>
+      <button id="ttsVoiceBtn">声音</button>
+      <button id="ttsSetBtn">${TICONS.gear}<span>设置</span></button>
+    </div>
+    <div class="tts-progress">
+      <div class="tts-bar"><i id="ttsBarFill"></i></div>
+      <div class="tts-progress-text" id="ttsProgressText"></div>
+    </div>
+    <div class="tts-bottom">
+      <button class="tts-bot-btn" id="ttsTocBtn">${TICONS.toc}<span>目录</span></button>
+      <button class="tts-bot-btn big" id="ttsPrev" aria-label="上一句">${TICONS.prev}</button>
+      <button class="tts-play-main" id="ttsPlay" aria-label="播放/暂停">${tts.state === 'playing' ? TICONS.pause : TICONS.play}</button>
+      <button class="tts-bot-btn big" id="ttsNext" aria-label="下一句">${TICONS.next}</button>
+      <button class="tts-bot-btn" id="ttsTimerBtn">${TICONS.timer}<span id="ttsTimerLabel">定时</span></button>
+    </div>
+    <div class="tts-sheet" id="ttsSheet" hidden></div>`;
+  document.body.appendChild(el);
+  el.style.background = `linear-gradient(180deg, ${await ttsBgColor()} 0%, #17181c 88%)`;
+  el.querySelector('#ttsCollapse').onclick = collapseTts;
+  el.querySelector('#ttsStop').onclick = closeTtsAll;
+  el.querySelector('#ttsOriginal').onclick = collapseTts;
+  el.querySelectorAll('[data-ttab]').forEach(b => b.onclick = () => openTtsFull(b.dataset.ttab));
+  el.querySelector('#ttsPlay').onclick = toggleTtsPlay;
+  el.querySelector('#ttsPrev').onclick = () => jumpSentence(-1);
+  el.querySelector('#ttsNext').onclick = () => jumpSentence(1);
+  el.querySelector('#ttsTocBtn').onclick = () => { collapseTts(); showToc('toc'); };
+  el.querySelector('#ttsRateBtn').onclick = () => showTtsSheet('rate');
+  el.querySelector('#ttsSetBtn').onclick = () => showTtsSheet('rate');
+  el.querySelector('#ttsVoiceBtn').onclick = () => showTtsSheet('voice');
+  el.querySelector('#ttsTimerBtn').onclick = () => showTtsSheet('timer');
+  el.querySelectorAll('[data-tsent]').forEach(p => p.onclick = () => {
+    tts.idx = Number(p.dataset.tsent);
+    tts.state = 'playing';
+    speakCurrent();
+  });
+  updateTtsPanel();
+  el.querySelector('.tts-script p.on')?.scrollIntoView({ block: 'center' });
+}
+function showTtsSheet(kind) {
+  const sheet = $('#ttsSheet');
+  if (!sheet) return;
+  if (!sheet.hidden && sheet.dataset.kind === kind) { sheet.hidden = true; return; }
+  sheet.dataset.kind = kind;
+  sheet.hidden = false;
+  if (kind === 'rate') {
+    sheet.innerHTML = `<div class="tts-sheet-row"><span>语速</span>
       <input type="range" id="ttsRate" min="0.5" max="2" step="0.1" value="${settings.ttsRate || 1}">
-      <span class="val" id="ttsRateVal">${(settings.ttsRate || 1).toFixed(1)}x</span></div>`;
-  document.body.appendChild(panel);
-  $('#ttsClose').onclick = () => { stopTts(); panel.remove(); };
-  $('#ttsPlay').onclick = () => {
-    if (tts.state === 'playing') pauseTts();
-    else if (tts.state === 'paused') resumeTts();
-    else startTts();
-  };
-  $('#ttsStop').onclick = () => stopTts();
-  $('#ttsPrev').onclick = () => jumpSentence(-1);
-  $('#ttsNext').onclick = () => jumpSentence(1);
-  $('#ttsRate').oninput = e => {
-    settings.ttsRate = Number(e.target.value);
-    $('#ttsRateVal').textContent = settings.ttsRate.toFixed(1) + 'x';
-    persistSettings();
-    if (tts.state === 'playing') speakCurrent(); // 新语速重读当前句
-  };
+      <b id="ttsRateVal">${(settings.ttsRate || 1).toFixed(1)}x</b></div>
+      <div class="tts-sheet-note">声音用系统默认发音人，跟随手机朗读设置</div>`;
+    sheet.querySelector('#ttsRate').oninput = e => {
+      settings.ttsRate = Number(e.target.value);
+      $('#ttsRateVal').textContent = settings.ttsRate.toFixed(1) + 'x';
+      const btn = $('#ttsRateBtn'); if (btn) btn.textContent = `语速 ${settings.ttsRate.toFixed(1)}x`;
+      persistSettings();
+      if (tts.state === 'playing') speakCurrent(); // 新语速重读当前句
+    };
+  } else if (kind === 'voice') {
+    sheet.innerHTML = `<div class="tts-sheet-note big">声音：系统默认发音人<br>在手机系统设置里换朗读引擎/发音人，这里自动跟随</div>`;
+  } else {
+    const mins = [0, 5, 10, 15, 30, 60];
+    sheet.innerHTML = `<div class="tts-timer-opts">${mins.map(m =>
+      `<button data-timer="${m}" class="${(tts.timerMin || 0) === m ? 'on' : ''}">${m ? m + '分钟' : '不定时'}</button>`).join('')}</div>`;
+    sheet.querySelectorAll('[data-timer]').forEach(b => b.onclick = () => {
+      setTtsTimer(Number(b.dataset.timer));
+      sheet.hidden = true;
+    });
+  }
+}
+function setTtsTimer(min) {
+  clearTimeout(tts.timerId); clearInterval(tts.timerTick);
+  tts.timerMin = min;
+  tts.timerEnd = min ? Date.now() + min * 60000 : 0;
+  if (min) {
+    tts.timerId = setTimeout(() => { toast('定时到，朗读已停止'); stopTts(); }, min * 60000);
+    tts.timerTick = setInterval(updateTtsPanel, 1000);
+    toast(`${min} 分钟后停止朗读`);
+  } else toast('已取消定时');
+  updateTtsPanel();
 }
 function updateTtsPanel() {
-  const play = $('#ttsPlay'), sent = $('#ttsSentence'), title = $('#ttsTitle');
-  if (play) play.textContent = tts.state === 'playing' ? '⏸' : '▶';
+  const playing = tts.state === 'playing';
+  const play = $('#ttsPlay');
+  if (play) play.innerHTML = playing ? TICONS.pause : TICONS.play;
+  const sent = $('#ttsSentence');
   if (sent) sent.textContent = tts.sentences[tts.idx] || '点播放从本章开头读';
-  if (title) title.textContent = `朗读 · ${loc?.chapterTitle || ''}`;
+  const title = $('#ttsTitle');
+  if (title) title.textContent = loc?.chapterTitle || '';
+  const total = tts.sentences.length;
+  const fill = $('#ttsBarFill');
+  if (fill) fill.style.width = total ? `${Math.round((tts.idx + (playing ? 0.5 : 0)) / total * 100)}%` : '0%';
+  const pt = $('#ttsProgressText');
+  if (pt) pt.textContent = total ? `第 ${Math.min(tts.idx + 1, total)} / ${total} 句` : '';
+  const tl = $('#ttsTimerLabel');
+  if (tl) {
+    if (tts.timerEnd && tts.timerEnd > Date.now()) {
+      const s = Math.ceil((tts.timerEnd - Date.now()) / 1000);
+      tl.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    } else tl.textContent = '定时';
+  }
+  document.querySelectorAll('.tts-script p[data-tsent]').forEach(p => {
+    const on = Number(p.dataset.tsent) === tts.idx;
+    if (on && !p.classList.contains('on')) p.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    p.classList.toggle('on', on);
+  });
+  // 迷你播放器：朗读中且全屏页没开时悬浮在阅读页左下
+  const showMini = tts.state !== 'idle' && !document.querySelector('.tts-full');
+  const mini = showMini ? ensureTtsMini() : document.querySelector('.tts-mini');
+  if (mini) {
+    mini.style.display = showMini ? 'flex' : 'none';
+    const mp = mini.querySelector('#ttsMiniPlay');
+    if (mp) mp.innerHTML = playing ? TICONS.pause : TICONS.play;
+  }
 }
 function startTts() {
   if (!isNative() && !window.speechSynthesis) { toast('这台设备不支持朗读'); return; }
-  tts.sentences = reader.chapterSentences();
-  tts.chapterSection = reader.sectionIndex;
-  tts.idx = 0;
-  if (!tts.sentences.length) { toast('本章没有可读的文字'); return; }
+  if (!loadTtsSentences()) { toast('本章没有可读的文字'); return; }
   tts.state = 'playing';
   scheduleAuto();
   speakCurrent();
@@ -895,6 +1072,7 @@ function resumeTts() {
 function stopTts(silent = false) {
   if (tts.state === 'idle' && silent) return;
   tts.state = 'idle';
+  clearTimeout(tts.timerId); clearInterval(tts.timerTick); tts.timerMin = 0; tts.timerEnd = 0;
   if (isNative()) nativeTtsStop();
   window.speechSynthesis?.cancel();
   reader?.clearSentenceHighlight();

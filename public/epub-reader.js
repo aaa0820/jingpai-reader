@@ -403,16 +403,16 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       // indent 为 null/undefined 时不写，跟随原书缩进
       // 默认两端对齐+首行缩进2字（原版式也一样，只叠元素选择器不盖精排类样式）
       const align = (cur.original || cur.justify) ? 'text-align:justify;' : '';
-      const indent = cur.original ? 'text-indent:2em;'
-        : (cur.indent === null || cur.indent === undefined) ? '' : `text-indent:${cur.indent}em;`;
+      const indent = (cur.indent !== null && cur.indent !== undefined) ? `text-indent:${cur.indent}em;`
+        : cur.original ? 'text-indent:2em;' : '';
       css += `${face}
         html{font-size:${fs}px;font-family:${stack};font-weight:350;letter-spacing:${ls};-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
         body{line-height:${lh};margin:0;color:${ink};background:transparent}
         body p{line-height:${lh};margin-top:${pm}${custom ? '!important' : ''};margin-bottom:${pm}${custom ? '!important' : ''};margin-left:0;margin-right:0;letter-spacing:inherit;${align}${indent}}
         mark.cl-hl{color:inherit;border-radius:2px;padding:0}
         mark.cl-search{background:#ffe08a;color:inherit;border-radius:2px;padding:0}
-        ::highlight(cl-tts){background:rgba(255,214,120,.55)}
-        .cl-tts-para{background:rgba(255,214,120,.35);border-radius:4px}
+        ::highlight(cl-tts){background:rgba(255,214,120,.28);text-decoration:underline;text-decoration-color:#e8a13a;text-decoration-thickness:2px;text-underline-offset:4px}
+        .cl-tts-para{background:rgba(255,214,120,.22);border-radius:4px;text-decoration:underline;text-decoration-color:#e8a13a;text-decoration-thickness:2px;text-underline-offset:4px}
         ::selection{background:rgba(160,190,255,.45)}`;
     }
     if (cur.mode === 'paginated' && !fixed) {
