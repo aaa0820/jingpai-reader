@@ -365,7 +365,10 @@ input[type=range]{accent-color:#8a7f6a}
   display:flex;align-items:center;justify-content:center;font-size:17px;color:#2c2f35;
   box-shadow:0 4px 14px rgba(40,45,60,.08)}
 .round-btn svg{width:20px;height:20px}
-.round-btn.bordered{border:1.6px solid #222;background:transparent;box-shadow:none;font-weight:700}
+#shelfMore{background:rgba(233,234,238,.9);box-shadow:none;color:#3c3f45}
+#shelfMore svg{width:20px;height:20px;display:block}
+.plus-capsule button{display:flex;align-items:center;justify-content:center}
+.plus-capsule svg{width:18px;height:18px;display:block}
 .plus-capsule{display:flex;align-items:center;background:rgba(255,255,255,.78);
   backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
   border-radius:999px;padding:0 8px;box-shadow:0 4px 14px rgba(40,45,60,.08)}
@@ -404,8 +407,8 @@ input[type=range]{accent-color:#8a7f6a}
 /* 书架页（Reeden 式） */
 .shelf-head{display:flex;align-items:center;justify-content:space-between;
   padding:calc(28px + env(safe-area-inset-top)) 2px 14px}
-.shelf-title{font-size:30px;font-weight:800;color:#14161a;padding:0;display:flex;align-items:center;gap:4px}
-.shelf-title .chev{font-size:19px;font-weight:600;margin-top:4px}
+.shelf-title{font-size:24px;font-weight:800;color:#14161a;padding:0;display:flex;align-items:center;gap:4px}
+.shelf-title .chev{font-size:15px;font-weight:600;margin-top:3px}
 .search-capsule{display:flex;align-items:center;gap:9px;width:100%;text-align:left;
   background:#e9eaee;border-radius:999px;padding:13px 18px;font-size:15px;color:#9a9ea6;margin-bottom:20px}
 .search-capsule svg{width:19px;height:19px;flex:none}
@@ -424,7 +427,8 @@ input[type=range]{accent-color:#8a7f6a}
 .book-card .bc-title{margin-top:9px;font-size:15px;font-weight:600;color:#1d1f24}
 .bc-foot{display:flex;align-items:center;justify-content:space-between;margin-top:3px}
 .bc-progress{font-size:13px;color:#a3a7af}
-.bc-more{color:#a3a7af;font-size:14px;font-weight:700;padding:2px 4px;letter-spacing:1px}
+.bc-more{color:#a3a7af;padding:4px 2px;display:flex;align-items:center;justify-content:center}
+.bc-more svg{width:16px;height:16px;display:block}
 .book-row{cursor:pointer}
 .book-row .bc-more{flex:none}
 /* 悬浮继续阅读胶囊（底栏上方，毛玻璃高透） */

@@ -231,12 +231,13 @@ export function createShelf(ctx) {
     if (p > 0) return (Math.round(p * 100) / 100).toFixed(2).replace(/\.?0+$/, '') + '%';
     return b.lastReadAt ? '0%' : '未读过';
   };
+  const DOTS = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
   const bookCard = b => `
     <div class="book-card" data-book="${b.id}" role="button" tabindex="0">
       ${coverHtml(b)}
       <span class="bc-title">${esc(b.title)}</span>
       <span class="bc-foot"><span class="bc-progress">${progressText(b)}</span>
-        <button class="bc-more" data-more="${b.id}" aria-label="更多">···</button></span>
+        <button class="bc-more" data-more="${b.id}" aria-label="更多">${DOTS}</button></span>
     </div>`;
   const bookRow = b => `
     <div class="book-row" data-book="${b.id}" role="button" tabindex="0">
@@ -245,7 +246,7 @@ export function createShelf(ctx) {
       <span class="bc-sub">${esc(b.author || '佚名')} · ${esc(catLabel(b))} · ${filesOf(b.id).map(f => f.format.toUpperCase()).join('/')}</span>
       ${b.progress?.percent ? `<span class="br-bar"><i style="width:${Math.min(100, b.progress.percent)}%"></i></span>` : ''}</span>
       <span class="bc-progress">${progressText(b)}</span>
-      <button class="bc-more" data-more="${b.id}" aria-label="更多">···</button>
+      <button class="bc-more" data-more="${b.id}" aria-label="更多">${DOTS}</button>
     </div>`;
   const lastReadBook = () => books.filter(b => b.lastReadAt)
     .sort((a, b) => b.lastReadAt - a.lastReadAt)[0] || null;
@@ -383,23 +384,44 @@ export function createShelf(ctx) {
      书名/作者·已读%，继续阅读胶囊+「…」，下方全部藏书展开 */
   function viewHome() {
     if (!books.length) {
-      shell('home', `<div class="home-head"><h1>书架</h1></div>
+      shell('home', `<div class="home-head"><h1>首页</h1></div>
         <div class="shelf-empty"><h1>精排阅读器</h1>
         <p>还没有书。导入手机里的 epub / txt / pdf，<br>先自动分类，确认后再入库。</p>
         <button class="primary-btn" id="emptyImport">导入图书</button></div>`, { cls: 'home-page' });
       root.querySelector('#emptyImport').onclick = () => show({ name: 'import' });
       return;
     }
-    let hero = books.filter(b => b.lastReadAt).sort((a, b) => b.lastReadAt - a.lastReadAt).slice(0, 10);
-    if (!hero.length) hero = [...books].sort((a, b) => b.createdAt - a.createdAt).slice(0, 10);
+    // 首页=阅读历史：只显示读过的书，按最近阅读排序；没读过的走书架页
+    const hero = books.filter(b => b.lastReadAt).sort((a, b) => b.lastReadAt - a.lastReadAt).slice(0, 10);
+    if (!hero.length) {
+      shell('home', `<div class="home-hero" id="homeHero">
+        <div class="home-head"><h1>首页</h1>
+          <span class="home-head-btns"><span class="plus-capsule">
+            <button id="homeImport" aria-label="导入">＋</button>
+            <button id="homeMore" aria-label="更多">${DOTS}</button></span></span></div>
+        <div class="shelf-empty"><h1>还没有阅读记录</h1>
+        <p>这里显示最近读过的书。<br>去书架选一本开始读吧。</p>
+        <button class="primary-btn" id="goShelf">去书架选书</button></div></div>`, { cls: 'home-page' });
+      root.querySelector('#goShelf').onclick = () => show({ name: 'shelf' });
+      root.querySelector('#homeImport').onclick = () => startImport('file');
+      root.querySelector('#homeMore').onclick = () => openSheet(`
+        <button class="sheet-item" data-act="file">导入文件</button>
+        <button class="sheet-item" data-act="dir">导入整个文件夹</button>
+        <button class="sheet-item cancel" data-act="cancel">取消</button>`, wrap => {
+        wrap.querySelector('[data-act="file"]').onclick = () => { closeSheet(); startImport('file'); };
+        wrap.querySelector('[data-act="dir"]').onclick = () => { closeSheet(); startImport('dir'); };
+        wrap.querySelector('[data-act="cancel"]').onclick = closeSheet;
+      });
+      return;
+    }
     heroIndex = Math.min(heroIndex, hero.length - 1);
     const pending = books.filter(b => b.top === '待确认').length;
     shell('home', `
       <div class="home-hero" id="homeHero">
-        <div class="home-head"><h1>书架</h1>
+        <div class="home-head"><h1>首页</h1>
           <span class="home-head-btns">
             <span class="plus-capsule"><button id="homeImport" aria-label="导入">＋</button>
-              <button id="homeMore" aria-label="更多">···</button></span>
+              <button id="homeMore" aria-label="更多">${DOTS}</button></span>
           </span></div>
         <div class="hero-track" id="heroTrack">${hero.map(b => `
           <div class="hero-slide" data-hero="${b.id}">
@@ -496,7 +518,7 @@ export function createShelf(ctx) {
     shell('shelf', `
       <div class="shelf-head">
         <button class="shelf-title" id="catDropdown">${esc(shelfTitle())}<span class="chev">⌄</span></button>
-        <button class="round-btn bordered" id="shelfMore" aria-label="更多">···</button>
+        <button class="round-btn" id="shelfMore" aria-label="更多">${DOTS}</button>
       </div>
       <div class="cat-panel" id="catPanel" hidden>
         <button class="cat-item ${!shelfFilter.top ? 'on' : ''}" data-cat="|">全部<span>${books.length}</span></button>
