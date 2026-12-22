@@ -97,7 +97,9 @@ def main(apk):
     for d in dexes:
         for cls, proto, name in d.methods:
             if name == '<init>':
-                # 构造器不可继承，必须在类本身
+                # 构造器不可继承，必须在类本身；系统框架类构造器在运行时提供，跳过
+                if cls.startswith(('Landroid/', 'Ljava/', 'Ljavax/')):
+                    continue
                 if cls in classes and (name, proto) not in classes[cls][2]:
                     missing_m.add(f'{cls}->{name}{proto}')
             elif cls in classes and not lookup(cls, 'm', (name, proto)):
