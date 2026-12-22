@@ -197,9 +197,26 @@ export function createShelf(ctx) {
 
   const filesOf = bookId => fileMetas.filter(f => f.bookId === bookId)
     .sort((a, b) => ({ epub: 0, txt: 1, pdf: 2 }[a.format] - { epub: 0, txt: 1, pdf: 2 }[b.format]) || b.addedAt - a.addedAt);
+  // 读过判定：lastReadAt / 进度更新时间 / 有进度 / 有阅读统计或笔记，任一算读过
+  // （旧数据可能只有 progress 或统计，lastReadAt 没写上，不能把读过的书过滤掉）
+  const readAtOf = b => {
+    let t = Math.max(b.lastReadAt || 0, b.progress?.updatedAt || 0);
+    if (!t) {
+      let read = (b.progress?.percent || 0) > 0;
+      if (!read) {
+        try {
+          const d = JSON.parse(localStorage.getItem(`jingpaiData:${b.id}`) || '{}');
+          read = (d.stats?.totalSec || 0) > 0 || (d.stats?.pages || 0) > 0
+            || (d.bookmarks?.length || 0) > 0 || (d.highlights?.length || 0) > 0;
+        } catch {}
+      }
+      if (read) t = b.createdAt || 1;
+    }
+    return t;
+  };
   const statusOf = b => {
     const p = b.progress?.percent || 0;
-    return p >= 99 ? 'finished' : p > 0 || b.lastReadAt ? 'reading' : 'unread';
+    return p >= 99 ? 'finished' : p > 0 || readAtOf(b) ? 'reading' : 'unread';
   };
   const catLabel = b => b.top === '待确认' ? '待确认' : `${b.top} / ${b.sub}`;
 
@@ -232,7 +249,7 @@ export function createShelf(ctx) {
     const p = b.progress?.percent || 0;
     if (p >= 99) return '已读完';
     if (p > 0) return (Math.round(p * 100) / 100).toFixed(2).replace(/\.?0+$/, '') + '%';
-    return b.lastReadAt ? '0%' : '未读过';
+    return readAtOf(b) ? '0%' : '未读过';
   };
   const DOTS = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
   const bookCard = b => `
@@ -249,8 +266,8 @@ export function createShelf(ctx) {
       ${b.progress?.percent ? `<span class="br-bar"><i style="width:${Math.min(100, b.progress.percent)}%"></i></span>` : ''}</span>
       <span class="bc-progress">${progressText(b)}</span>
     </div>`;
-  const lastReadBook = () => books.filter(b => b.lastReadAt)
-    .sort((a, b) => b.lastReadAt - a.lastReadAt)[0] || null;
+  const lastReadBook = () => books.filter(b => readAtOf(b))
+    .sort((a, b) => readAtOf(b) - readAtOf(a))[0] || null;
 
   // 封面主色（首页背景动态取色）：采样封面缩图，取饱和像素加权平均，缓存本机
   async function coverColor(book) {
@@ -406,7 +423,7 @@ export function createShelf(ctx) {
       return;
     }
     // 首页=阅读历史：只显示读过的书，按最近阅读排序；没读过的走书架页
-    const hero = books.filter(b => b.lastReadAt).sort((a, b) => b.lastReadAt - a.lastReadAt).slice(0, 10);
+    const hero = books.filter(b => readAtOf(b)).sort((a, b) => readAtOf(b) - readAtOf(a)).slice(0, 10);
     if (!hero.length) {
       shell('home', `<div class="home-hero" id="homeHero">
         <div class="home-head"><h1>首页</h1>
@@ -518,7 +535,7 @@ export function createShelf(ctx) {
       (!listState.format || filesOf(b.id).some(f => f.format === listState.format)) &&
       (!listState.status || statusOf(b) === listState.status));
     const by = {
-      recent: (a, b) => (b.lastReadAt || 0) - (a.lastReadAt || 0) || b.createdAt - a.createdAt,
+      recent: (a, b) => readAtOf(b) - readAtOf(a) || b.createdAt - a.createdAt,
       added: (a, b) => b.createdAt - a.createdAt,
       title: (a, b) => a.title.localeCompare(b.title, 'zh'),
     };
@@ -984,6 +1001,8 @@ export function createShelf(ctx) {
     let blob = meta.nativePath ? await nativeFileBlob(meta.nativePath).catch(() => null)
       : await idbGet('fileData', meta.id);
     if (!blob) return ctx.toast('文件读不出来，可能已被清理');
+    book.lastReadAt = Date.now();
+    idbPut('books', book).catch(() => {});
     book._fileSize = meta.size;
     if (book.hasCover && !book._coverUrl) {
       const cover = await idbGet('covers', book.id).catch(() => null);
@@ -1526,8 +1545,22 @@ export function createShelf(ctx) {
 
   return {
     async init() {
-      try { await reload(); } catch (e) { console.error('书库读取失败，先显示空书架', e); }
-      // 清掉上次导入没入库就退出的原生暂存文件
+      let loaded = false;
+      for (let i = 0; i < 3 && !loaded; i++) {
+        try { await reload(); loaded = true; }
+        catch (e) { console.error('书库读取失败，重试', e); await new Promise(r => setTimeout(r, 300)); }
+      }
+      if (!loaded) {
+        // 读不出来不等于没书：显示重试，不清暂存文件（keep 为空会误删已入库书文件）
+        root.innerHTML = `<div class="shelf home-page"><div class="shelf-scroll">
+          <div class="home-head"><h1>首页</h1></div>
+          <div class="shelf-empty"><h1>书库读取失败</h1>
+          <p>书还在，只是这次没读出来。<br>点重试，或关掉 App 重新打开。</p>
+          <button class="primary-btn" id="retryLoad">重试</button></div></div></div>`;
+        root.querySelector('#retryLoad').onclick = () => this.init();
+        return;
+      }
+      // 清掉上次导入没入库就退出的原生暂存文件（只在书库读成功后，keep 列表可信）
       if (isNative()) cleanupOrphans(fileMetas.map(f => f.nativePath).filter(Boolean));
       show({ name: 'home' }, { replace: true });
     },
@@ -1543,7 +1576,8 @@ export function createShelf(ctx) {
     get fileMetas() { return fileMetas; },
     // 阅读进度回写（app.js 在 relocate/返回时调用）
     async updateProgress(bookId, progress) {
-      const b = books.find(x => x.id === bookId);
+      let b = books.find(x => x.id === bookId);
+      if (!b) { b = await idbGet('books', bookId).catch(() => null); if (b) books.push(b); }
       if (!b) return;
       b.progress = { ...progress, updatedAt: Date.now() };
       b.lastReadAt = Date.now();
