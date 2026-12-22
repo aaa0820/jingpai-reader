@@ -992,8 +992,17 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       const a = e.target.closest?.('a[href]');
       const img = e.target.closest?.('img');
       const svg = e.target.closest?.('svg');
-      // 图片被链接包着时点按是看图，不是跳链接
-      if (img) {
+      // 翻页区优先：两侧点按永远翻页，不误触图片放大；
+      // 整页图/封面页（fullbleed）和出血大图点按只翻页/唤菜单，不放大
+      const vw = doc.documentElement.clientWidth, vh = doc.documentElement.clientHeight;
+      const inTurnZone = cur.mode === 'paginated' && (e.clientX < vw * 0.3 || e.clientX > vw * 0.7);
+      const isPageImage = el => {
+        if (curFullbleed) return true;
+        const r = el.getBoundingClientRect();
+        return r.width >= vw * 0.92 && r.height >= vh * 0.42;
+      };
+      // 正文插图明确点中（中央区）才放大；图片被链接包着时点按是看图，不是跳链接
+      if (img && !inTurnZone && !isPageImage(img)) {
         e.preventDefault();
         // srcset 里挑最大的一张（原图），别拿缩略图拉大
         let src = img.currentSrc || img.src;
@@ -1006,7 +1015,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         zoomImage(src, img.alt || '');
         return;
       }
-      if (a) {
+      if (a && !(inTurnZone && a.querySelector('img,svg')) && !(a.querySelector('img,svg') && isPageImage(a.querySelector('img,svg')))) {
         const href = a.getAttribute('href') || '';
         if (/^https?:/i.test(href)) { e.preventDefault(); window.open(href, '_blank', 'noopener'); return; }
         if (href.startsWith('blob:') || href.startsWith('data:')) return;
@@ -1016,7 +1025,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         await followLink(href, isNote);
         return;
       }
-      if (svg && svg.querySelector('image')) {
+      if (svg && svg.querySelector('image') && !inTurnZone && !isPageImage(svg)) {
         e.preventDefault();
         // 直接取 SVG 里嵌的原图地址；序列化整个 SVG 当 <img> 时外部 blob 资源加载不了，
         // 只剩占位/空白被拉满屏（马赛克）
