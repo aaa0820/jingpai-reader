@@ -267,7 +267,9 @@ function bindReaderChrome({ onSeek, onPrevCh, onNextCh, onBookmark, onSearch }) 
   $('#rPrevCh').onclick = onPrevCh;
   $('#rNextCh').onclick = onNextCh;
   const seek = $('#rSeek');
-  seek.oninput = () => { $('#rStatPct').textContent = (seek.value / 10).toFixed(seek.value % 10 ? 1 : 0) + ' %'; };
+  const paintSeek = () => seek.style.setProperty('--fill', (seek.value / 10) + '%');
+  paintSeek();
+  seek.oninput = () => { paintSeek(); $('#rStatPct').textContent = (seek.value / 10).toFixed(seek.value % 10 ? 1 : 0) + ' %'; };
   seek.onchange = () => onSeek(seek.value / 1000);
   updateStatsRow();
 }
@@ -327,7 +329,7 @@ function onRelocate(l) {
   $('#rPage').textContent = settings.mode === 'paginated'
     ? `${l.page + 1} / ${l.pageCount}` : `${Math.round(l.fraction * 100)}%`;
   if (document.activeElement !== $('#rSeek')) {
-    $('#rSeek').value = Math.round(l.fraction * 1000);
+    $('#rSeek').value = Math.round(l.fraction * 1000); $('#rSeek').style.setProperty('--fill', (l.fraction * 100) + '%');
   }
   clearTimeout(saveTimer);
   saveTimer = setTimeout(saveProgress, 800);
@@ -1215,7 +1217,7 @@ function updateTextChrome() {
   $('#reader').classList.toggle('hide-header', t.format !== 'txt' || !ch?.title);
   $('#rPage').textContent = t.format === 'pdf' ? `${t.chapter + 1} / ${t.chapters.length}` : `${Math.round(frac * 100)}%`;
   if (document.activeElement !== $('#rSeek')) {
-    $('#rSeek').value = Math.round(frac * 1000);
+    $('#rSeek').value = Math.round(frac * 1000); $('#rSeek').style.setProperty('--fill', (frac * 100) + '%');
   }
   loc = { section: t.chapter, page: 0, pageCount: 1, within: frac, fraction: frac,
     chapterTitle: ch?.title || '', tocIndex: t.chapter, fullbleed: false, fixed: t.format === 'pdf' };
