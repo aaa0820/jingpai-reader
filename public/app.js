@@ -9,12 +9,11 @@ import { isNative, nativeKeepAwake, nativeImmersive, onVolumeKey, nativeSetVolum
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-// 字体预设：天真体参数照 Reeden 参考图第1章第2页实测对齐（21.4px/行高33/字距0.02em/段距5）
-// 思源细黑预设照 Reeden 参考收紧（19px/行高32/字距0.01em/段距6，真机反馈旧值太疏散）
+// 字体预设：2026-12-22 用户对比图定版，正文放大一档（《大魏芳华》第1章约14页）
 const FONT_PRESETS = {
-  custom: { fs: 21.4, lhPx: 33, ls: 0.02, pm: 5 },
-  default: { fs: 19, lhPx: 32, ls: 0.01, pm: 6 },
-  system: { fs: 19.5, lhPx: 32, ls: 0.01, pm: 6 },
+  custom: { fs: 23, lhPx: 36, ls: 0.02, pm: 5 },
+  default: { fs: 21, lhPx: 34, ls: 0.01, pm: 6 },
+  system: { fs: 21.5, lhPx: 34, ls: 0.01, pm: 6 },
 };
 const FONTS = [
   { id: 'custom', name: '天真体超大字库', sub: '自备字体' },

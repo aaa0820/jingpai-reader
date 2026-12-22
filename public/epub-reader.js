@@ -352,10 +352,10 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
   // 阅读器默认排版（照参考阅读器量：边距6.4%屏宽、行距约1.8、段距约0.45em）：
   // 只叠加在元素选择器上，书籍的类样式（章名/词条/浮动/卡牌等精排）优先级更高、不被覆盖。
   // 字号 18.5 + 字距 0.09em：字形本体比 20px 小一圈、字间空隙加大，每字占宽与断行不变
-  const DEFAULT_FS = 19, DEFAULT_LH = 1.68, DEFAULT_LH_PX = 32;
-  // 自备字体（如天真体超大字库，字面大）：21.4px + 字距 0.02em + 行高 33px + 段距 5px，
-  // 以用户参考图第1章第2页实测对齐：21 行断行逐行一致、页末「砸铁声。」、总页数 14
-  const CUSTOM_FS = 21.4, CUSTOM_LH_PX = 33;
+  // 2026-12-22 用户对比图定版：正文放大一档对齐第一张（《大魏芳华》第1章约14页，
+  // 旧值19/32只有12页）；自备字体同步放大
+  const DEFAULT_FS = 21, DEFAULT_LH = 1.67, DEFAULT_LH_PX = 34;
+  const CUSTOM_FS = 23, CUSTOM_LH_PX = 36;
   const fontStack = () => `${cur.font === 'custom' ? `'CLCustomFont',` : cur.font === 'system' ? '' : `'CLReaderFont',`}'MiSans','PingFang SC','Noto Sans SC','Noto Sans CJK SC','Microsoft YaHei',sans-serif`;
   // 书内 CSS 常给 p 单独指定字体族（如样本 p{font-family:DK-SONGTI}，且没内嵌该字体），
   // 只写 body 会被 p 的规则盖掉、正文回退系统字体，阅读器字体根本没应用上。
@@ -378,7 +378,11 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         svg{display:block;width:100vw;height:100dvh}
         img{display:block;width:100vw;height:100dvh;object-fit:cover}`;
     }
-    if (!fixed) css += `img,video{max-width:100%;height:auto}img{-webkit-user-drag:none}svg{max-width:100%}table{max-width:100%}`;
+    if (!fixed) css += `img,video{max-width:100%;height:auto}img{-webkit-user-drag:none}svg{max-width:100%}table{max-width:100%}
+      /* 多看出血图（duokan-bleed，如章首头图）：铺满屏宽不留边距，顶出血贴顶 */
+      .cl-bleed{width:100vw!important;max-width:none!important;margin-left:calc(-${margin()}px - 3.5px)!important;margin-right:-${margin()}px!important}
+      .cl-bleed-top{margin-top:-68px!important}
+      .cl-bleed img,.cl-bleed svg,img.cl-bleed,svg.cl-bleed{width:100%!important;max-width:none!important;height:auto;display:block}`;
     if (!fixed) {
       const customFont = cur.font === 'custom';
       // 原版式预设（照 Reeden 参考图实测对齐）；用户在设置里调滑杆后 original 自动关闭，
@@ -440,6 +444,27 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     return w && h ? { width: Number(w), height: Number(h) } : null;
   }
 
+  // 找出书内 CSS 里带 duokan-bleed 的选择器，标记对应元素出血铺满
+  function markBleed(doc) {
+    try {
+      const sels = [];
+      for (const css of book.cssTextCache?.values() || []) {
+        for (const m of css.matchAll(/([^{}]+)\{([^{}]*duokan-bleed\s*:\s*([a-z]+)[^{}]*)\}/gi)) {
+          for (const s of m[1].split(',')) {
+            const sel = s.trim().replace(/\/\*[\s\S]*?\*\//g, '').trim();
+            if (sel && !sel.includes(':')) sels.push([sel, m[3].toLowerCase()]);
+          }
+        }
+      }
+      for (const [sel, val] of sels) {
+        doc.querySelectorAll(sel).forEach(el => {
+          el.classList.add('cl-bleed');
+          if (val.includes('top')) el.classList.add('cl-bleed-top');
+        });
+      }
+      doc.querySelectorAll('[style*="duokan-bleed"]').forEach(el => el.classList.add('cl-bleed'));
+    } catch {}
+  }
   // 章节 HTML + 阅读器叠加层（render 与卷页快照共用，保证克隆页与真页一致）
   function sectionDocHtml(index, html) {
     const fixed = isFixed(index);
@@ -513,6 +538,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       // svg 封面按 slice 裁切铺满（书里写的是 meet 整图缩小）
       doc.querySelectorAll('svg').forEach(svg => svg.setAttribute('preserveAspectRatio', 'xMidYMid slice'));
     }
+    markBleed(doc);
     bindDoc(doc);
     applyAnnotationsToDoc(doc, sectionIndex); // 划线恢复（不改布局尺寸）
     layout(fixed, vp, fullbleed);
@@ -1251,8 +1277,9 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         doc.fonts?.ready?.catch(() => {}),
         ...[...doc.images].map(img => img.complete ? null : new Promise(r => { img.onload = img.onerror = r; })),
       ]),
-      new Promise(r => setTimeout(r, 350)),
+      new Promise(r => setTimeout(r, 180)),
     ]);
+    markBleed(doc);
     applyAnnotationsToDoc(doc, info.section); // 克隆页带划线（同章序列化已含、相邻章补画）
     info.fullbleed = maybeFullbleed && isFullbleed(doc);
     if (info.fullbleed) doc.querySelectorAll('svg').forEach(svg => svg.setAttribute('preserveAspectRatio', 'xMidYMid slice'));
@@ -1310,6 +1337,8 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const sec = sectionIndex, pg = page;
     prebuildTimer = setTimeout(async () => {
       for (const dir of [1, -1]) {
+        // 上一页预建错峰到空闲时，避免翻页后立刻建两套克隆层抢帧（照 Readest 延后离屏预载）
+        if (dir < 0) await new Promise(r => setTimeout(r, 1400));
         if (snapCache.get(dir)?.key === snapKey(dir)) continue;
         if (token !== prebuildToken || destroyed || anim.phase !== 'idle') return;
         if (sectionIndex !== sec || page !== pg || !canTurn(dir)) continue;
@@ -1317,7 +1346,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         if (!t || isFixed(t.section)) continue;
         try { await buildSnapshot(dir); } catch {}
       }
-    }, 220);
+    }, 120);
   }
   async function ensureSnapshot(dir) {
     const hit = snapCache.get(dir);
@@ -1375,6 +1404,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     Object.values(snap.layers).forEach(el => { el.style.visibility = 'visible'; });
     anim.layers = layers;
     anim.snap = snap;
+    anim.W = body.clientWidth; anim.H = body.clientHeight; // 拖动中不再读布局尺寸
   }
   let applyRaf = 0;
   function scheduleApply() {
@@ -1384,7 +1414,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
   function applyAnim() {
     const { layers, dir, dx } = anim;
     if (!layers) return;
-    const W = body.clientWidth, H = body.clientHeight;
+    const W = anim.W || body.clientWidth, H = anim.H || body.clientHeight;
     const mode = pageAnimMode();
     const snap = anim.snap;
     if (mode === 'slide') {
@@ -1463,7 +1493,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       const step = now => {
         if (anim.phase === 'idle') return;
         const t = Math.min(1, (now - start) / Math.max(1, duration));
-        const e = 1 - Math.pow(1 - t, 3);
+        const e = 1 - (1 - t) * (1 - t); // easeOutQuad，照 foliate-js
         anim.dx = from + (to - from) * e;
         applyAnim();
         if (t < 1) anim.raf = requestAnimationFrame(step);
@@ -1480,7 +1510,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const target = commit ? (dir > 0 ? -travel : travel) : 0;
     const dist = Math.abs(target - anim.dx);
     anim.phase = 'settle';
-    const ok = await tweenDx(target, Math.max(130, Math.min(430, dist / Math.max(1, W) * 430)));
+    const ok = await tweenDx(target, Math.max(160, Math.min(300, dist / Math.max(1, travel) * 300))); // 点按整程300ms，照 Readest
     if (!ok || anim.phase === 'idle') return;
     if (!commit) { cleanupAnim(); schedulePrebuild(); return; }
     anim.phase = 'committing';
@@ -1585,7 +1615,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     }
     const now = performance.now();
     drag.samples.push({ x: e.clientX, t: now });
-    drag.samples = drag.samples.filter(s => now - s.t < 120);
+    drag.samples = drag.samples.filter(s => now - s.t < 90);
     const dx = e.clientX - drag.startX;
     const dy = e.clientY - drag.startY;
     // 下拉添加书签（见山式）：纵向下拉与横向翻页分流，一次拖动只触发一次
@@ -1599,7 +1629,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     }
     if (cur.mode !== 'paginated') return;
     if (!drag.active) {
-      if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.15) return;
+      if (Math.abs(dx) < 10 || Math.abs(dx) < Math.abs(dy) * 1.3) return;
       let dir = dx < 0 ? 1 : -1;
       if (book.dir === 'rtl') dir = -dir;
       drag.active = true;
@@ -1649,13 +1679,13 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     let velocity = 0;
     // 停住再松手速度归零：样本按松手时刻过期，不能拿拖动中段的速度误判甩页
     const now = performance.now();
-    const recent = [...samples, { x: e.clientX, t: now }].filter(s => now - s.t < 120);
+    const recent = [...samples, { x: e.clientX, t: now }].filter(s => now - s.t < 90); // 速度窗90ms，照 foliate-js
     if (recent.length > 1) {
       const first = recent[0], last = recent[recent.length - 1];
       if (last.t > first.t) velocity = (last.x - first.x) / (last.t - first.t);
     }
     const commit = !cancelled && (Math.abs(anim.dx) > body.clientWidth * 0.22
-      || (dir > 0 ? velocity < -0.45 : velocity > 0.45));
+      || (dir > 0 ? velocity < -0.3 : velocity > 0.3));
     settle(commit);
   }
 
