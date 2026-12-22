@@ -39,7 +39,9 @@ jobs:
           } > android/keystore.properties
       - name: Launch test (Robolectric) + build release APK
         working-directory: android
-        run: ./gradlew testReleaseUnitTest assembleRelease --stacktrace
+        run: |
+          chmod +x gradlew
+          ./gradlew testReleaseUnitTest assembleRelease --stacktrace
       - name: Verify APK (dex refs / no sample-font / bridge)
         run: |
           set -euo pipefail
