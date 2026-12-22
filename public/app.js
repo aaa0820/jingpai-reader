@@ -217,7 +217,6 @@ function readerChromeHtml() {
       <span class="r-bar-spacer"></span>
       <button class="r-icon-btn" id="rBookmarkTop" aria-label="书签">${RICONS.bookmark}</button>
       <button class="r-icon-btn" id="rSearch" aria-label="搜索">${RICONS.search}</button>
-      <button class="r-icon-btn" id="rTocTop" aria-label="目录">${RICONS.menu}</button>
     </div>
     <div class="reader-body" id="rBody"><div class="boot">正在打开…</div></div>
     <div class="reader-header hide" id="rHeader"></div>
@@ -261,7 +260,6 @@ function bindReaderChrome({ onSeek, onPrevCh, onNextCh, onBookmark, onSearch }) 
   $('#rBack').onclick = () => showShelf();
   $('#rBookmarkTop').onclick = onBookmark;
   $('#rSearch').onclick = onSearch;
-  $('#rTocTop').onclick = () => showToc('toc');
   $('#rToc').onclick = () => showToc('toc');
   $('#rNight').onclick = toggleNight;
   $('#rSet').onclick = () => showSettings('main');
@@ -522,7 +520,7 @@ function showToc(tab = 'toc') {
   }
   document.body.insertAdjacentHTML('beforeend', `<div class="toc" id="toc"><div class="toc-panel">
     <div class="toc-head">
-      <div class="toc-cover">${info.coverUrl ? `<img src="${info.coverUrl}" alt="">` : esc((bookTitle || '书').slice(0, 1))}</div>
+      <div class="toc-cover">${info.coverUrl ? `<img src="${info.coverUrl}" alt="" onerror="this.remove()">` : esc((bookTitle || '书').slice(0, 1))}</div>
       <div class="toc-head-main">
         <div class="toc-book-title">${esc(bookTitle)} <span>›</span></div>
         <div class="toc-book-sub">${esc(info.author || '佚名')}</div>

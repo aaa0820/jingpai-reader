@@ -105,7 +105,7 @@ await sleep(400);
 const menuBtns = await page.evaluate(() =>
   [...document.querySelectorAll('.menu-actions button')].map(b => b.textContent.trim()));
 ok(menuBtns.join() === '目录,夜间,设置', '阅读底栏目录/夜间/设置无上下页', menuBtns.join());
-const topBtns = await page.evaluate(() => ['rBack','rBookmarkTop','rSearch','rTocTop','rTts']
+const topBtns = await page.evaluate(() => ['rBack','rBookmarkTop','rSearch','rTts']
   .map(id => !!document.getElementById(id)));
 ok(topBtns.every(Boolean), '顶栏返回/书签/搜索/目录+悬浮朗读钮', topBtns.join());
 const stats4 = await page.evaluate(() => document.querySelector('.r-stats4').innerText.replace(/\s+/g, ' '));

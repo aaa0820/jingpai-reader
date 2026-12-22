@@ -43,6 +43,11 @@ const idbAll = store => idb(store, 'readonly', s => s.getAll());
 const idbGet = (store, key) => idb(store, 'readonly', s => s.get(key));
 const idbPut = (store, val, key) => idb(store, 'readwrite', s => key === undefined ? s.put(val) : s.put(val, key));
 const idbDel = (store, key) => idb(store, 'readwrite', s => s.delete(key));
+// 书记录入库剥运行时字段：_coverUrl 是 blob: 临时地址，存进库重启后失效→封面破图
+const saveBook = book => {
+  const { _coverUrl, _fileSize, ...rest } = book;
+  return idbPut('books', rest);
+};
 
 function pinyinOf(text) {
   try {
@@ -222,6 +227,7 @@ export function createShelf(ctx) {
 
   async function reload() {
     [books, fileMetas] = await Promise.all([idbAll('books'), idbAll('fileMeta')]);
+    for (const b of books) { delete b._coverUrl; delete b._fileSize; }
   }
   function observeCovers(scope) {
     coverObserver?.disconnect();
@@ -324,7 +330,7 @@ export function createShelf(ctx) {
       wrap.querySelector('#sheetCat').onchange = async e => {
         const [top, sub] = e.target.value.split('|');
         book.top = top; book.sub = sub || '';
-        await idbPut('books', book);
+        await saveBook(book);
         ctx.toast('分类已改');
         closeSheet(); show(view);
       };
@@ -428,14 +434,12 @@ export function createShelf(ctx) {
       shell('home', `<div class="home-hero" id="homeHero">
         <div class="home-head"><h1>首页</h1>
           <span class="home-head-btns"><span class="plus-capsule">
-            <button id="homeImport" aria-label="导入">＋</button>
-            <button id="homeMore" aria-label="更多">${DOTS}</button></span></span></div>
+            <button id="homeImport" aria-label="导入">＋</button></span></span></div>
         <div class="shelf-empty"><h1>还没有阅读记录</h1>
         <p>这里显示最近读过的书。<br>去书架选一本开始读吧。</p>
         <button class="primary-btn" id="goShelf">去书架选书</button></div></div>`, { cls: 'home-page' });
       root.querySelector('#goShelf').onclick = () => show({ name: 'shelf' });
-      root.querySelector('#homeImport').onclick = () => startImport('file');
-      root.querySelector('#homeMore').onclick = () => openSheet(`
+      root.querySelector('#homeImport').onclick = () => openSheet(`
         <button class="sheet-item" data-act="file">导入文件</button>
         <button class="sheet-item" data-act="dir">导入整个文件夹</button>
         <button class="sheet-item cancel" data-act="cancel">取消</button>`, wrap => {
@@ -451,8 +455,7 @@ export function createShelf(ctx) {
       <div class="home-hero" id="homeHero">
         <div class="home-head"><h1>首页</h1>
           <span class="home-head-btns">
-            <span class="plus-capsule"><button id="homeImport" aria-label="导入">＋</button>
-              <button id="homeMore" aria-label="更多">${DOTS}</button></span>
+            <span class="plus-capsule"><button id="homeImport" aria-label="导入">＋</button></span>
           </span></div>
         <div class="hero-track" id="heroTrack">${hero.map(b => `
           <div class="hero-slide" data-hero="${b.id}">
@@ -472,8 +475,7 @@ export function createShelf(ctx) {
       </div>
       ${pending ? `<button class="pending-banner" id="pendingEntry">待确认 ${pending} 本，点这里批量改类 ›</button>` : ''}
     `, { cls: 'home-page' });
-    root.querySelector('#homeImport').onclick = () => startImport('file');
-    root.querySelector('#homeMore').onclick = () => openSheet(`
+    root.querySelector('#homeImport').onclick = () => openSheet(`
       <button class="sheet-item" data-act="file">导入文件</button>
       <button class="sheet-item" data-act="dir">导入整个文件夹</button>
       <button class="sheet-item cancel" data-act="cancel">取消</button>`, wrap => {
@@ -634,7 +636,7 @@ export function createShelf(ctx) {
       const val = root.querySelector('#pendingBatchCat').value;
       if (!val) return ctx.toast('先选分类');
       const [top, sub] = val.split('|');
-      for (const b of list) { b.top = top; b.sub = sub; await idbPut('books', b); }
+      for (const b of list) { b.top = top; b.sub = sub; await saveBook(b); }
       ctx.toast(`已改类 ${list.length} 本`);
       viewShelf();
     };
@@ -971,7 +973,7 @@ export function createShelf(ctx) {
       if (cat) cat.onchange = async e => {
         const [top, sub] = e.target.value.split('|');
         b.top = top; b.sub = sub || '';
-        await idbPut('books', b);
+        await saveBook(b);
         ctx.toast('分类已改');
       };
       const del = root.querySelector('#detailDelete');
@@ -1002,11 +1004,12 @@ export function createShelf(ctx) {
       : await idbGet('fileData', meta.id);
     if (!blob) return ctx.toast('文件读不出来，可能已被清理');
     book.lastReadAt = Date.now();
-    idbPut('books', book).catch(() => {});
+    saveBook(book).catch(() => {});
     book._fileSize = meta.size;
-    if (book.hasCover && !book._coverUrl) {
+    if (book.hasCover) {
       const cover = await idbGet('covers', book.id).catch(() => null);
       if (cover) book._coverUrl = URL.createObjectURL(cover);
+      else delete book._coverUrl;
     }
     ctx.openReader(book, meta, blob, targetSection);
   }
@@ -1198,17 +1201,17 @@ export function createShelf(ctx) {
             pinyin: pinyinOf(it.title) + ' ' + pinyinOf(it.author),
             createdAt: Date.now(), lastReadAt: 0, progress: null };
           books.push(book);
-          await idbPut('books', book);
+          await saveBook(book);
           if (it.coverBlob) await idbPut('covers', it.coverBlob, book.id);
           summary.added++;
         } else {
           summary.merged++;
           if (!book.hasCover && it.coverBlob) {
             book.hasCover = true;
-            await idbPut('books', book);
+            await saveBook(book);
             await idbPut('covers', it.coverBlob, book.id);
           }
-          if (!book.description && it.description) { book.description = it.description; await idbPut('books', book); }
+          if (!book.description && it.description) { book.description = it.description; await saveBook(book); }
         }
         const meta = { id: uid(), bookId: book.id, format: it.format, name: it.file.name,
           size: it.file.size, sha256: it.sha256, addedAt: Date.now(),
@@ -1581,7 +1584,7 @@ export function createShelf(ctx) {
       if (!b) return;
       b.progress = { ...progress, updatedAt: Date.now() };
       b.lastReadAt = Date.now();
-      await idbPut('books', b);
+      await saveBook(b);
     },
     // 导入时先做 vhea 字节修正再存（天真体原文件 WebView 会拒载），返回修正后的 Blob 供界面直接用
     async saveFont(file, name) {
@@ -1607,7 +1610,7 @@ export function createShelf(ctx) {
         const b = { id: 'seed' + i, title: '测试书' + i, author: '作者' + (i % 50),
           description: '', subjects: [], top, sub: subs[i % subs.length], hasCover: false,
           pinyin: 'ceshishu' + i, createdAt: Date.now() - i * 1000, lastReadAt: 0, progress: null };
-        await idbPut('books', b);
+        await saveBook(b);
       }
       await reload();
     },
