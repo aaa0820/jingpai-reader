@@ -1425,7 +1425,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       anim.layers.topOverlay.remove();
     }
     if (stage) { stage.style.clipPath = ''; stage.style.transform = ''; }
-    root.classList.remove('curling');
+    root.classList.remove('curling', 'curl-committing');
     anim = { phase: 'idle', dir: 0, dx: 0, dragY: 0, snap: null, layers: null, raf: 0, tweenDone: null };
   }
   function cancelAnim() {
@@ -1463,14 +1463,22 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     anim.phase = 'committing';
     const snap = anim.snap;
     const targetInfo2 = snap?.targetInfo;
+    // 提交期把目标页克隆层提到最上（curl-committing，照漫读目标位图压顶）：
+    // 跨章 render 新建的 stage 带背景色且 z 高于下层克隆，新 iframe 未画出时会露一帧空白（真机实测闪）
+    root.classList.add('curl-committing');
+    const painted = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     if (targetInfo2 && targetInfo2.section === sectionIndex) {
       scrollToPage(targetInfo2.page);
       report();
+      await painted(); // 真页滚动重绘完成再撤克隆层，同帧切换
+      if (anim.phase === 'idle') return;
       cleanupAnim();
       schedulePrebuild();
     } else if (targetInfo2) {
-      // 跨章：新章在卷页画面下渲染完再撤覆盖层，进度按 within 定位不跳页
+      // 跨章：新章在目标页克隆层下渲染完、真页画出两帧再撤覆盖层，进度按 within 定位不跳页
       await render(targetInfo2.section, { within: dir > 0 ? 0 : 1 }, { keepOverlay: true });
+      await painted();
+      if (anim.phase === 'idle') return;
       cleanupAnim();
       clearSnapshots();
       schedulePrebuild();

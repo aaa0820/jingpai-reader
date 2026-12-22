@@ -122,6 +122,9 @@ input[type=range]{accent-color:#8a7f6a}
 .curl-overlay{position:absolute;inset:0;overflow:hidden;pointer-events:none}
 .curl-under{z-index:3}
 .curl-top{z-index:5}
+/* 提交期目标页克隆层压顶盖住未画出的新 stage，防卷页结束露一帧空白 */
+.reader.curl-committing .curl-under{z-index:6}
+.reader.curl-committing .curl-overlay{display:none}
 .curl-layer{position:absolute;inset:0;overflow:hidden;contain:strict}
 .reader.curling .curl-layer{will-change:transform,clip-path}
 .curl-layer-inner,.curl-back-inner{position:absolute;inset:0;transform-origin:0 50%}
