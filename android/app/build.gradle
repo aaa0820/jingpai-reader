@@ -7,8 +7,8 @@ android {
         applicationId "io.github.aaa0820.jingpaireader"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1000013
-        versionName "1.0.13"
+        versionCode 1000014
+        versionName "1.0.14"
         // 只打 arm64（用户设备）
         ndk { abiFilters "arm64-v8a" }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"

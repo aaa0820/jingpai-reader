@@ -1004,6 +1004,7 @@ export function createShelf(ctx) {
       : await idbGet('fileData', meta.id);
     if (!blob) return ctx.toast('文件读不出来，可能已被清理');
     book.lastReadAt = Date.now();
+    if (!book.firstReadAt) book.firstReadAt = book.lastReadAt; // 首次开始阅读时间（我的阅读时间线用）
     saveBook(book).catch(() => {});
     book._fileSize = meta.size;
     if (book.hasCover) {
@@ -1199,7 +1200,7 @@ export function createShelf(ctx) {
           book = { id: uid(), title: it.title, author: it.author, description: it.description,
             subjects: it.subjects, top: it.top, sub: it.sub, hasCover: !!it.coverBlob,
             pinyin: pinyinOf(it.title) + ' ' + pinyinOf(it.author),
-            createdAt: Date.now(), lastReadAt: 0, progress: null };
+            createdAt: Date.now(), lastReadAt: 0, firstReadAt: 0, progress: null };
           books.push(book);
           await saveBook(book);
           if (it.coverBlob) await idbPut('covers', it.coverBlob, book.id);
@@ -1486,6 +1487,9 @@ export function createShelf(ctx) {
       <span class="me-chev">›</span>
     </button>`;
   const ME_ICONS = {
+    gift: 'M4 10h16v11H4Z M12 10v11M4 10V6h16v4 M12 6a3 3 0 1 1 3-3c0 2-3 3-3 3Zm0 0a3 3 0 1 0-3-3c0 2 3 3 3 3Z',
+    sync: 'M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4',
+    reading: 'M4 6.5C6 5 9 4.5 12 6.5c3-2 6-1.5 8 0v13c-2-1.5-5-2-8 0-3-2-6-1.5-8 0Z M12 6.5v13',
     note: 'M6 3.5h12V21l-6-4.2L6 21Z', tag: 'M4 4h7l9 9-7 7-9-9Z M8 8h.01',
     cat: 'M4 5h16M4 12h16M4 19h10', word: 'M5 4h14v16H5Z M9 8h6M9 12h6',
     list: 'M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01',
@@ -1501,21 +1505,102 @@ export function createShelf(ctx) {
     about: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z M12 11v6M12 7.5h.01',
   };
   const meIcon = k => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="${ME_ICONS[k]}"/></svg>`;
+
+  const profileOf = () => lsJson('jingpaiProfile', { name: '', avatar: '' });
+  const lastBackupText = () => {
+    const t = Number(localStorage.getItem('jingpaiLastBackupAt') || 0);
+    if (!t) return '从未备份';
+    const d = new Date(t);
+    return `上次备份 ${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  function exportBackup() {
+    const data = {};
+    for (const b of books) data[b.id] = meBookData(b.id);
+    const backup = {
+      app: 'jingpai-reader', kind: 'backup', version: 1,
+      exportedAt: new Date().toISOString(), appVersion: ctx.appVersion || '',
+      profile: profileOf(), settings: { ...ctx.settings },
+      local: { words: lsJson('jingpaiWords', []), booklists: lsJson('jingpaiBooklists', []),
+        customCats: lsJson('jingpaiCustomCats', {}), pendingTags: lsJson('jingpaiPendingTags', []) },
+      books: books.map(b => { const { _coverUrl, _fileSize, ...rest } = b;
+        return { ...rest, files: filesOf(b.id).map(({ nativePath, ...f }) => f) }; }),
+      data,
+    };
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
+    const d = new Date();
+    a.download = `jingpai-backup-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    localStorage.setItem('jingpaiLastBackupAt', String(Date.now()));
+  }
+  async function importBackup(file) {
+    const backup = JSON.parse(await file.text());
+    if (backup?.app !== 'jingpai-reader' || backup?.kind !== 'backup')
+      throw new Error('不是精排阅读的备份文件');
+    if (backup.profile) lsSet('jingpaiProfile', backup.profile);
+    if (backup.settings) {
+      Object.assign(ctx.settings, backup.settings);
+      ctx.persistSettings(); ctx.applyAppearance?.();
+    }
+    const localMap = { words: 'jingpaiWords', booklists: 'jingpaiBooklists',
+      customCats: 'jingpaiCustomCats', pendingTags: 'jingpaiPendingTags' };
+    for (const [k, key] of Object.entries(localMap))
+      if (backup.local?.[k] !== undefined) lsSet(key, backup.local[k]);
+    let restored = 0, skipped = 0;
+    for (const bb of backup.books || []) {
+      const match = books.find(b => b.id === bb.id)
+        || books.find(b => normKey(b.title, b.author) === normKey(bb.title, bb.author));
+      if (!match) { skipped++; continue; } // 书文件不在备份里，没导入的书先跳过
+      for (const f of ['progress', 'firstReadAt', 'lastReadAt', 'tags', 'top', 'sub', 'description'])
+        if (bb[f] !== undefined) match[f] = bb[f];
+      await saveBook(match);
+      if (backup.data?.[bb.id]) lsSet(`jingpaiData:${match.id}`, backup.data[bb.id]);
+      restored++;
+    }
+    await reload();
+    return { restored, skipped };
+  }
   async function viewMe() {
     const totalBytes = fileMetas.reduce((s, f) => s + (f.size || 0), 0);
     const notes = allNotes().length;
     const words = lsJson('jingpaiWords', []).length;
     const lists = lsJson('jingpaiBooklists', []).length;
     const authors = new Set(books.map(b => b.author || '佚名')).size;
+    const mr = myReadingItems();
+    const mrCount = k => mr.filter(x => x.status === k).length;
+    const profile = profileOf();
     shell('me', `
       <div class="page-head"><h1>我的</h1></div>
+      <button class="me-profile" data-me="profile">
+        <span class="me-avatar">${profile.avatar
+          ? `<img src="${profile.avatar}" alt="">`
+          : esc((profile.name || '书').slice(0, 1))}</span>
+        <span class="me-profile-name">${esc(profile.name || '书友')}</span>
+        <span class="me-chev">›</span>
+      </button>
+      <button class="me-premium" data-me="premium">
+        <span class="me-ic">${meIcon('gift')}</span>
+        <span class="me-item-main"><b>高级功能已全部解锁</b><span>本地免费 · 无需开通会员</span></span>
+        <span class="me-premium-tag">已解锁</span>
+      </button>
+      <div class="me-duo">
+        <button class="me-duo-card" data-me="sync">
+          <span class="me-ic">${meIcon('sync')}</span>
+          <span class="me-duo-main"><b>同步</b><span>${lastBackupText()}</span></span>
+        </button>
+        <button class="me-duo-card" data-me="notes">
+          <span class="me-ic">${meIcon('note')}</span>
+          <span class="me-duo-main"><b>笔记</b><span>${notes} 条</span></span>
+        </button>
+      </div>
       <div class="me-stats">
         <div><b>${books.length}</b><span>本书</span></div>
         <div><b>${fileMetas.length}</b><span>个文件</span></div>
         <div><b>${fmtSize(totalBytes)}</b><span>占用空间</span></div>
       </div>
       <section class="me-group">
-        ${meRow(meIcon('note'), '笔记', notes ? `${notes} 条划线笔记` : '还没有笔记', 'notes')}
+        ${meRow(meIcon('reading'), '我的阅读', mr.length ? `${mr.length} 本 · 在读 ${mrCount('reading')} · 搁置 ${mrCount('shelved')} · 读完 ${mrCount('finished')}` : '还没有阅读记录', 'myreading')}
         ${meRow(meIcon('tag'), '标签管理', '', 'tags')}
         ${meRow(meIcon('cat'), '分类管理', '', 'cats')}
         ${meRow(meIcon('word'), '生词管理', words ? `${words} 个生词` : '选字时可收藏生词', 'words')}
@@ -1546,8 +1631,223 @@ export function createShelf(ctx) {
   const bookRowsHtml = list => list.length
     ? `<div class="book-list">${list.map(bookRow).join('')}</div>`
     : '<div class="drawer-empty">这里还没有书</div>';
+
+  /* ---------- 我的阅读（照 Reeden 参考图）：全部/在读/搁置/读完 + 搜索 +
+     按开始阅读年月分组的时间线卡片，点卡继续阅读。数据真算：
+     开始时间用 firstReadAt（打开书时记录）；旧书没有的用最早阅读记录
+     （统计日期/书签/笔记）兜底，再没有用添加时间，卡片上注明。
+     搁置 = 读过、没读完、30 天没读。 ---------- */
+  const myReadingState = { tab: 'all', q: '', collapsed: new Set() };
+  function myReadingItems() {
+    const now = Date.now(), DAY = 86400000;
+    const out = [];
+    for (const b of books) {
+      const data = meBookData(b.id);
+      const st = data.stats || {};
+      const dayKeys = Object.keys(st.days || {}).filter(k => st.days[k] > 0).sort();
+      const marks = [...(data.bookmarks || []), ...(data.highlights || [])]
+        .map(x => x.at || 0).filter(Boolean);
+      const pct = b.progress?.percent || 0;
+      const read = pct > 0 || b.lastReadAt || b.firstReadAt || dayKeys.length
+        || (st.totalSec || 0) > 0 || (st.pages || 0) > 0 || marks.length;
+      if (!read) continue;
+      let first = b.firstReadAt || 0, firstNote = '';
+      if (!first) {
+        const cand = [
+          ...(dayKeys.length ? [new Date(dayKeys[0] + 'T12:00:00').getTime()] : []),
+          ...(marks.length ? [Math.min(...marks)] : []),
+        ].filter(Boolean);
+        if (cand.length) { first = Math.min(...cand); firstNote = '按最早记录'; }
+        else { first = b.createdAt || now; firstNote = '按添加时间'; }
+      }
+      const last = Math.max(b.lastReadAt || 0, b.progress?.updatedAt || 0,
+        ...(dayKeys.length ? [new Date(dayKeys[dayKeys.length - 1] + 'T23:59:59').getTime()] : []),
+        ...(marks.length ? [Math.max(...marks)] : []), first);
+      const status = pct >= 99 ? 'finished'
+        : now - last > 30 * DAY ? 'shelved' : 'reading';
+      out.push({ b, pct, first, firstNote, last, status,
+        chars: st.chars || 0, totalSec: st.totalSec || 0 });
+    }
+    return out.sort((x, y) => y.first - x.first || y.last - x.last);
+  }
+  const fmtChars = n => !n ? '' : n >= 10000
+    ? (Math.round(n / 1000) / 10).toFixed(1).replace(/\.0$/, '') + ' 万字'
+    : n + ' 字';
+  function viewMyReading() {
+    const items = myReadingItems();
+    const counts = { all: items.length,
+      reading: items.filter(x => x.status === 'reading').length,
+      shelved: items.filter(x => x.status === 'shelved').length,
+      finished: items.filter(x => x.status === 'finished').length };
+    shell('me', `
+      <div class="mr-head">
+        <button class="sub-back" id="mrBack" aria-label="返回">‹</button>
+        <h1>我的阅读</h1><span></span>
+      </div>
+      <div class="mr-tabs">${[['all', '全部'], ['reading', '在读'], ['shelved', '搁置'], ['finished', '读完']]
+        .map(([k, n]) => `<button data-mr-tab="${k}" class="${myReadingState.tab === k ? 'on' : ''}">${n} <span>${counts[k]}</span></button>`).join('')}
+      </div>
+      <label class="mr-search">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+        <input id="mrQ" placeholder="搜索 ${counts.all} 本书" value="${esc(myReadingState.q)}">
+      </label>
+      <div id="mrList"></div>`);
+    root.querySelector('#mrBack').onclick = () => goBack();
+    const listEl = root.querySelector('#mrList');
+    function renderList() {
+      root.querySelectorAll('[data-mr-tab]').forEach(el =>
+        el.classList.toggle('on', el.dataset.mrTab === myReadingState.tab));
+      const q = myReadingState.q.trim().toLowerCase();
+      const list = items.filter(x =>
+        (myReadingState.tab === 'all' || x.status === myReadingState.tab)
+        && (!q || x.b.title.toLowerCase().includes(q)
+          || (x.b.author || '').toLowerCase().includes(q)
+          || (x.b.pinyin || '').toLowerCase().includes(q)));
+      if (!list.length) {
+        listEl.innerHTML = `<div class="drawer-empty">${q ? '没搜到这本书'
+          : myReadingState.tab === 'all' ? '还没有阅读记录，打开一本书开始读吧'
+          : '这里还没有书'}</div>`;
+        return;
+      }
+      // 按开始阅读的年/月分组（新到旧），年和月都可折叠
+      const years = new Map();
+      for (const x of list) {
+        const d = new Date(x.first), y = d.getFullYear(), m = d.getMonth() + 1;
+        if (!years.has(y)) years.set(y, new Map());
+        if (!years.get(y).has(m)) years.get(y).set(m, []);
+        years.get(y).get(m).push(x);
+      }
+      const card = x => {
+        const d = new Date(x.first);
+        const meta = [`${d.getMonth() + 1}月开始阅读${x.firstNote ? '（' + x.firstNote + '）' : ''}`,
+          fmtChars(x.chars), x.totalSec ? fmtDurLong(x.totalSec) : ''].filter(Boolean).join(' · ');
+        return `<button class="mr-card" data-mr-book="${x.b.id}">
+          <span class="mr-card-main">
+            <span class="mr-pct">读到 <b>${(Math.min(100, x.pct)).toFixed(1)}%</b></span>
+            <span class="mr-title">${esc(x.b.title)}</span>
+            <span class="mr-meta">${meta}</span>
+          </span>
+          ${coverHtml(x.b, 'mr-cover')}
+        </button>`;
+      };
+      listEl.innerHTML = [...years.entries()].map(([y, months]) => {
+        const yCount = [...months.values()].reduce((s, a) => s + a.length, 0);
+        const yKey = 'y' + y, yClosed = myReadingState.collapsed.has(yKey);
+        return `<div class="mr-year">
+          <button class="mr-group-head year" data-mr-fold="${yKey}">
+            <i class="mr-dot on"></i><b>${y}年</b><span class="mr-chev ${yClosed ? '' : 'open'}">⌄</span><span class="mr-count">${yCount}</span>
+          </button>
+          ${yClosed ? '' : [...months.entries()].map(([m, arr]) => {
+            const mKey = `m${y}-${m}`, mClosed = myReadingState.collapsed.has(mKey);
+            return `<button class="mr-group-head" data-mr-fold="${mKey}">
+                <i class="mr-dot"></i><b>${m}月</b><span class="mr-chev ${mClosed ? '' : 'open'}">⌄</span><span class="mr-count">${arr.length}</span>
+              </button>
+              ${mClosed ? '' : `<div class="mr-cards">${arr.map(card).join('')}</div>`}`;
+          }).join('')}
+        </div>`;
+      }).join('')
+        + (items.some(x => x.firstNote)
+          ? '<p class="mr-note">旧书没有记录开始时间，按最早阅读记录或添加时间估算，卡片上已注明。</p>' : '');
+      listEl.querySelectorAll('[data-mr-fold]').forEach(el => el.onclick = () => {
+        const k = el.dataset.mrFold;
+        myReadingState.collapsed.has(k) ? myReadingState.collapsed.delete(k)
+          : myReadingState.collapsed.add(k);
+        renderList();
+      });
+      listEl.querySelectorAll('[data-mr-book]').forEach(el => el.onclick = () => {
+        const b = books.find(x => x.id === el.dataset.mrBook);
+        if (b) openBookFile(b, b.progress?.format); // 点卡继续阅读
+      });
+      observeCovers(listEl);
+    }
+    root.querySelectorAll('[data-mr-tab]').forEach(el => el.onclick = () => {
+      myReadingState.tab = el.dataset.mrTab; renderList();
+    });
+    root.querySelector('#mrQ').addEventListener('input', e => {
+      myReadingState.q = e.target.value; renderList();
+    });
+    renderList();
+  }
   async function viewMeSub(kind, arg) {
     const S = ctx.settings;
+    if (kind === 'profile') {
+      const profile = profileOf();
+      meSubShell('头像昵称', `
+        <div class="me-profile-edit">
+          <span class="me-avatar big">${profile.avatar
+            ? `<img src="${profile.avatar}" alt="">` : esc((profile.name || '书').slice(0, 1))}</span>
+          <button class="chip on" id="avatarPick">换头像</button>
+          ${profile.avatar ? '<button class="chip" id="avatarClear">恢复默认</button>' : ''}
+        </div>
+        <div class="me-form"><input id="nickInput" placeholder="昵称" maxlength="20"
+          value="${esc(profile.name || '')}"><button class="chip on" id="nickSave">保存</button></div>
+        <div class="drawer-empty" style="padding-top:14px">头像和昵称只保存在本机</div>
+        <input type="file" id="avatarFile" accept="image/*" hidden>`);
+      const fileInput = root.querySelector('#avatarFile');
+      root.querySelector('#avatarPick').onclick = () => fileInput.click();
+      fileInput.onchange = async () => {
+        const f = fileInput.files[0]; if (!f) return;
+        try {
+          const bmp = await createImageBitmap(f);
+          const side = Math.min(bmp.width, bmp.height);
+          const c = document.createElement('canvas'); c.width = c.height = 256;
+          c.getContext('2d').drawImage(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2,
+            side, side, 0, 0, 256, 256);
+          const p = profileOf();
+          p.avatar = c.toDataURL('image/jpeg', 0.85);
+          lsSet('jingpaiProfile', p);
+          ctx.toast('头像已保存，只在本机');
+          viewMeSub('profile');
+        } catch { ctx.toast('这张图片读不出来，换一张试试'); }
+      };
+      root.querySelector('#avatarClear')?.addEventListener('click', () => {
+        const p = profileOf(); p.avatar = ''; lsSet('jingpaiProfile', p);
+        viewMeSub('profile');
+      });
+      root.querySelector('#nickSave').onclick = () => {
+        const p = profileOf();
+        p.name = root.querySelector('#nickInput').value.trim();
+        lsSet('jingpaiProfile', p);
+        ctx.toast('昵称已保存');
+        viewMeSub('profile');
+      };
+    } else if (kind === 'premium') {
+      meSubShell('高级功能', `<section class="me-group">
+        ${['精排版式原样保留', '仿真卷页翻页', '朗读与定时关闭', '划线笔记与生词',
+          '阅读统计与我的阅读', '标签 / 书单 / 分类管理', '自备字体导入', '本地备份与恢复']
+          .map(n => `<div class="me-item static"><span class="me-item-main"><b>${n}</b></span>
+            <span class="me-check">✓ 已解锁</span></div>`).join('')}
+        </section>
+        <div class="drawer-empty" style="padding-top:16px">全部功能本地免费使用，没有会员、没有收费。</div>`);
+    } else if (kind === 'sync') {
+      meSubShell('同步 · 本地备份', `<section class="me-group">
+        <div class="me-item static"><span class="me-item-main"><b>上次备份</b>
+          <span>${lastBackupText().replace('上次备份 ', '')}</span></span></div>
+        <button class="me-item" id="backupExport"><span class="me-item-main"><b>导出备份</b>
+          <span>进度、笔记、统计、设置、头像昵称打包成一个文件</span></span><span class="me-chev">›</span></button>
+        <button class="me-item" id="backupImport"><span class="me-item-main"><b>导入备份</b>
+          <span>选之前导出的备份文件恢复</span></span><span class="me-chev">›</span></button>
+        </section>
+        <div class="drawer-empty" style="padding:16px 18px;line-height:1.7">
+          备份不含书籍文件本体。换手机时先把书导入新手机，再导入备份，
+          进度和笔记会按书名对上恢复。</div>
+        <input type="file" id="backupFile" accept=".json,application/json" hidden>`);
+      root.querySelector('#backupExport').onclick = () => {
+        exportBackup();
+        ctx.toast('备份文件已导出，存好它');
+        viewMeSub('sync');
+      };
+      const fileInput = root.querySelector('#backupFile');
+      root.querySelector('#backupImport').onclick = () => fileInput.click();
+      fileInput.onchange = async () => {
+        const f = fileInput.files[0]; if (!f) return;
+        try {
+          const r = await importBackup(f);
+          ctx.toast(`恢复完成：${r.restored} 本对上${r.skipped ? `，${r.skipped} 本还没导入先跳过` : ''}`);
+          viewMeSub('sync');
+        } catch (e) { ctx.toast('导入失败：' + e.message); }
+      };
+    } else if (kind === 'myreading') { viewMyReading(); return; }
     if (kind === 'notes') {
       const notes = allNotes();
       meSubShell('笔记', notes.length ? `<div class="me-note-list">${notes.map((n, i) => `
@@ -1961,6 +2261,7 @@ export function createShelf(ctx) {
       if (!b) return;
       b.progress = { ...progress, updatedAt: Date.now() };
       b.lastReadAt = Date.now();
+      if (!b.firstReadAt) b.firstReadAt = b.lastReadAt;
       await saveBook(b);
     },
     // 导入时先做 vhea 字节修正再存（天真体原文件 WebView 会拒载），返回修正后的 Blob 供界面直接用

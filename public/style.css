@@ -864,3 +864,80 @@ html[data-appearance="dark"] .round-btn{background:#232429;color:#e8e8ea}
 html[data-appearance="dark"] .page-head h1,html[data-appearance="dark"] .home-head h1{color:#e8e8ea}
 
 .bottom-capsule button.on,.bottom-capsule button.on .nav-ic{color:#fff}
+
+/* 我的阅读（照 Reeden 参考图：页签计数/搜索胶囊/年月时间线/白卡右封面） */
+.mr-head{display:flex;align-items:center;gap:4px;
+  padding:calc(14px + env(safe-area-inset-top)) 0 8px}
+.mr-head h1{font-size:21px;margin:0;font-weight:750}
+.mr-head>span{width:40px}
+.mr-head .sub-back{width:34px;font-size:34px}
+.mr-tabs{display:flex;gap:26px;padding:10px 2px 0}
+.mr-tabs button{font-size:16.5px;color:#8b8f97;padding:0 0 9px;position:relative}
+.mr-tabs button span{font-size:14.5px}
+.mr-tabs button.on{color:#14161a;font-weight:700}
+.mr-tabs button.on::after{content:'';position:absolute;left:0;right:0;bottom:0;
+  height:3px;border-radius:99px;background:#1c7fe0}
+.mr-search{display:flex;align-items:center;gap:9px;background:#e9eaee;
+  border-radius:999px;padding:12px 18px;margin:16px 0 8px;color:#9a9ea6}
+.mr-search svg{width:19px;height:19px;flex:none}
+.mr-search input{flex:1;min-width:0;border:0;background:none;outline:none;
+  font:inherit;font-size:15px;color:#23262c}
+.mr-group-head{display:flex;align-items:center;gap:10px;width:100%;text-align:left;
+  padding:16px 2px 6px;color:#23262c}
+.mr-group-head.year{padding-top:22px}
+.mr-group-head b{font-size:17px;font-weight:700}
+.mr-group-head.year b{font-size:19px}
+.mr-dot{width:13px;height:13px;border-radius:50%;background:#b9bcc2;flex:none}
+.mr-dot.on{background:#1c7fe0}
+.mr-chev{color:#9a9ea6;font-size:15px;transform:rotate(-90deg);transition:transform .2s}
+.mr-chev.open{transform:none}
+.mr-count{color:#9a9ea6;font-size:15px}
+.mr-cards{display:flex;flex-direction:column;gap:14px;margin:8px 0 6px 34px;position:relative}
+.mr-cards::before{content:'';position:absolute;left:-28px;top:6px;bottom:6px;
+  border-left:2px dotted #d8dae0}
+.mr-card{display:flex;align-items:center;gap:14px;width:100%;text-align:left;
+  background:#fff;border-radius:16px;padding:16px 18px;
+  box-shadow:0 4px 16px rgba(60,50,30,.05)}
+.mr-card-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:5px}
+.mr-pct{font-size:15px;color:#3c3f45}
+.mr-pct b{font-size:24px;font-weight:800;color:#14161a;letter-spacing:.2px}
+.mr-title{font-size:15.5px;color:#6d7078;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mr-meta{font-size:13.5px;color:#9a9ea6;line-height:1.45}
+.cover.mr-cover{width:58px;border-radius:6px;box-shadow:0 6px 14px rgba(40,40,50,.22)}
+.mr-note{font-size:12.5px;color:#b3b7bf;text-align:center;margin:20px 10px 0;line-height:1.6}
+html[data-appearance="dark"] .mr-tabs button.on{color:#e8e8ea}
+html[data-appearance="dark"] .mr-search{background:#232429}
+html[data-appearance="dark"] .mr-search input{color:#e8e8ea}
+html[data-appearance="dark"] .mr-group-head{color:#e8e8ea}
+html[data-appearance="dark"] .mr-card{background:#232429}
+html[data-appearance="dark"] .mr-pct{color:#c9ccd2}
+html[data-appearance="dark"] .mr-pct b{color:#fff}
+html[data-appearance="dark"] .mr-title{color:#a8abb3}
+html[data-appearance="dark"] .mr-cards::before{border-left-color:#34353d}
+
+/* 我的页顶部（照参考图：头像昵称/高级功能卡/同步·笔记双卡） */
+.me-profile{display:flex;align-items:center;gap:14px;width:100%;text-align:left;
+  padding:4px 2px 16px}
+.me-avatar{width:58px;height:58px;border-radius:50%;flex:none;overflow:hidden;
+  background:linear-gradient(150deg,#ded7c8,#b8ac93);color:#fff;font-size:24px;
+  font-weight:700;display:flex;align-items:center;justify-content:center}
+.me-avatar img{width:100%;height:100%;object-fit:cover}
+.me-avatar.big{width:92px;height:92px;font-size:38px}
+.me-profile-name{flex:1;min-width:0;font-size:19px;font-weight:650;color:#23262c;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.me-premium{display:flex;align-items:center;gap:13px;width:100%;text-align:left;
+  background:#fff;border-radius:18px;padding:17px 18px;font-size:15.5px;color:#23262c;
+  box-shadow:0 6px 20px rgba(60,50,30,.06)}
+.me-premium-tag{flex:none;color:#2e9e6b;font-size:13.5px;font-weight:650}
+.me-duo{display:flex;gap:14px;margin-top:14px}
+.me-duo-card{flex:1;display:flex;align-items:center;gap:12px;text-align:left;
+  background:#fff;border-radius:18px;padding:16px 18px;color:#23262c;
+  box-shadow:0 6px 20px rgba(60,50,30,.06);min-width:0}
+.me-duo-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.me-duo-main b{font-size:16px;font-weight:600}
+.me-duo-main span{font-size:12.5px;color:#9a9ea6;line-height:1.4}
+.me-stats{margin-top:14px}
+.me-profile-edit{display:flex;flex-direction:column;align-items:center;gap:14px;padding:22px 0 6px}
+html[data-appearance="dark"] .me-profile-name{color:#e8e8ea}
+html[data-appearance="dark"] .me-premium,html[data-appearance="dark"] .me-duo-card{
+  background:#232429;color:#e8e8ea}
