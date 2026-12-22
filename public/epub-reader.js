@@ -401,12 +401,14 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       const stack = fontStack();
       // 排版细调（两端对齐/首行缩进）：只叠元素选择器，精排类样式不被覆盖；
       // indent 为 null/undefined 时不写，跟随原书缩进
-      const align = cur.justify ? 'text-align:justify;' : '';
-      const indent = (cur.indent === null || cur.indent === undefined) ? '' : `text-indent:${cur.indent}em;`;
+      // 默认两端对齐+首行缩进2字（原版式也一样，只叠元素选择器不盖精排类样式）
+      const align = (cur.original || cur.justify) ? 'text-align:justify;' : '';
+      const indent = cur.original ? 'text-indent:2em;'
+        : (cur.indent === null || cur.indent === undefined) ? '' : `text-indent:${cur.indent}em;`;
       css += `${face}
         html{font-size:${fs}px;font-family:${stack};font-weight:350;letter-spacing:${ls};-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
-        body{line-height:${lh};margin-top:0;margin-bottom:0;color:${ink};background:transparent}
-        body p{line-height:${lh};margin-top:${pm}${custom ? '!important' : ''};margin-bottom:${pm}${custom ? '!important' : ''};letter-spacing:inherit;${align}${indent}}
+        body{line-height:${lh};margin:0;color:${ink};background:transparent}
+        body p{line-height:${lh};margin-top:${pm}${custom ? '!important' : ''};margin-bottom:${pm}${custom ? '!important' : ''};margin-left:0;margin-right:0;letter-spacing:inherit;${align}${indent}}
         mark.cl-hl{color:inherit;border-radius:2px;padding:0}
         mark.cl-search{background:#ffe08a;color:inherit;border-radius:2px;padding:0}
         ::highlight(cl-tts){background:rgba(255,214,120,.55)}
@@ -1160,7 +1162,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
   let snapHolders = null, prebuildTimer = 0, prebuildToken = 0;
 
   const pageAnimMode = () => ['simulation', 'slide', 'cover', 'none'].includes(cur.pageAnim) ? cur.pageAnim : 'simulation';
-  const bandMax = () => Math.max(56, Math.min(110, body.clientWidth * 0.19));
+  const bandMax = () => Math.max(64, Math.min(140, body.clientWidth * 0.26));
   const bandFor = lifted => bandMax() * Math.min(1, Math.max(0.3, 0.3 + lifted / Math.max(1, body.clientWidth * 0.55)));
   function canTurn(dir) {
     return dir > 0
@@ -1297,6 +1299,36 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     wrap._info = info;
     return wrap;
   }
+  function fillBackText(inner, doc) {
+    const W = body.clientWidth, H = body.clientHeight;
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    const frag = document.createDocumentFragment();
+    let count = 0, node;
+    while ((node = walker.nextNode()) && count < 500) {
+      if (!node.textContent.trim()) continue;
+      const range = doc.createRange();
+      range.selectNodeContents(node);
+      const rects = range.getClientRects();
+      let style = null;
+      const text = node.textContent;
+      const totalW = [...rects].reduce((a, r) => a + r.width, 0) || 1;
+      let used = 0;
+      for (const r of rects) {
+        const n = Math.max(1, Math.round(text.length * r.width / totalW));
+        const part = text.slice(used, used + n); used += n;
+        if (r.width < 2 || r.left < -4 || r.left > W || r.top < -4 || r.top > H) continue;
+        if (!style) style = getComputedStyle(node.parentElement);
+        const s = document.createElement('span');
+        s.className = 'curl-back-line';
+        s.textContent = part;
+        s.style.cssText = `left:${r.left}px;top:${r.top}px;width:${Math.ceil(r.width)}px;height:${Math.ceil(r.height)}px;`
+          + `font-size:${style.fontSize};font-family:${style.fontFamily};font-weight:${style.fontWeight};color:${style.color}`;
+        frag.appendChild(s);
+        if (++count >= 500) break;
+      }
+    }
+    inner.appendChild(frag);
+  }
   async function buildSnapshot(dir) {
     const key = snapKey(dir);
     const hit = snapCache.get(dir);
@@ -1307,13 +1339,23 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const curInfo = currentInfo();
     const layers = {};
     if (mode === 'simulation') {
-      if (dir > 0) {
-        layers.under = await cloneFrame({ ...target }, { holder: 'under' });
-        layers.back = await cloneFrame({ ...curInfo }, { back: true, holder: 'top' });
-      } else {
-        layers.flat = await cloneFrame({ ...target }, { holder: 'top' });
-        layers.back = await cloneFrame({ ...target }, { back: true, holder: 'top' });
-      }
+      // 背面带用纸面层不克隆 iframe：克隆整章解析是长任务主源，少一层少一半预建成本，
+      // 卷带光影由 backGrad 渐变承担（真书背面本就近纸面）
+      const back = document.createElement('div');
+      back.className = 'curl-layer curl-back-paper';
+      back.style.background = cur.bg || '#ececea';
+      back.style.visibility = 'hidden';
+      back.appendChild(document.createElement('div')).className = 'curl-back-inner';
+      ensureSnapHolders().top.appendChild(back);
+      layers.back = back;
+      if (dir > 0) layers.under = await cloneFrame({ ...target }, { holder: 'under' });
+      else layers.flat = await cloneFrame({ ...target }, { holder: 'top' });
+      // 背面镜像文字：空闲预建时提取可见页文字行渲染进纸面层，拖动只动 transform
+      try {
+        const srcDoc = dir > 0 ? iframe?.contentDocument
+          : layers.flat.querySelector('iframe')?.contentDocument;
+        if (srcDoc) fillBackText(back.firstElementChild, srcDoc);
+      } catch {}
     } else if (mode === 'slide' || mode === 'cover') {
       layers.side = await cloneFrame({ ...target }, { holder: dir > 0 || mode === 'slide' ? 'under' : 'top' });
     } else return null;
@@ -1337,8 +1379,9 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const sec = sectionIndex, pg = page;
     prebuildTimer = setTimeout(async () => {
       for (const dir of [1, -1]) {
-        // 上一页预建错峰到空闲时，避免翻页后立刻建两套克隆层抢帧（照 Readest 延后离屏预载）
-        if (dir < 0) await new Promise(r => setTimeout(r, 1400));
+        // 预建克隆是长任务（序列化+解析整章）：下一页空闲450ms建，上一页4秒空闲后建，
+        // 不抢翻页后紧接着的拖动帧（照 Readest 拖动中不预载相邻章）
+        if (dir < 0) await new Promise(r => setTimeout(r, 4000));
         if (snapCache.get(dir)?.key === snapKey(dir)) continue;
         if (token !== prebuildToken || destroyed || anim.phase !== 'idle') return;
         if (sectionIndex !== sec || page !== pg || !canTurn(dir)) continue;
@@ -1346,7 +1389,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         if (!t || isFixed(t.section)) continue;
         try { await buildSnapshot(dir); } catch {}
       }
-    }, 120);
+    }, 450);
   }
   async function ensureSnapshot(dir) {
     const hit = snapCache.get(dir);
@@ -1400,6 +1443,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     }
     root.append(underOverlay, topOverlay);
     root.classList.add('curling');
+    root.classList.toggle('curl-sim', mode === 'simulation');
     // 调用方紧接着同步 applyAnim 定位，同帧内显示不闪
     Object.values(snap.layers).forEach(el => { el.style.visibility = 'visible'; });
     anim.layers = layers;
@@ -1438,25 +1482,32 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const lifted = Math.abs(dx);
     const band = bandFor(lifted);
     const fold = dir > 0 ? W + dx : dx - band;
-    const tilt = Math.max(-22, Math.min(22, (0.5 - anim.dragY / Math.max(1, H)) * 44));
-    const foldTop = fold + tilt, foldBot = fold - tilt;
-    const bandTop = foldTop + band, bandBot = foldBot + band;
-    const flatPoly = `polygon(0px 0px, ${foldTop}px 0px, ${foldBot}px ${H}px, 0px ${H}px)`;
-    const bandPoly = `polygon(${foldTop}px 0px, ${bandTop}px 0px, ${bandBot}px ${H}px, ${foldBot}px ${H}px)`;
+    const tilt = Math.max(-36, Math.min(36, (0.5 - anim.dragY / Math.max(1, H)) * 72));
     const skew = Math.atan2(-2 * tilt, H) * 180 / Math.PI;
+    // transform-only 遮罩（照 foliate-js 只动合成层）：不用 clip-path——它每帧逼 WebView
+    // 重绘整屏 iframe 层，真机拖动卡。改溢出容器位移+内层反向位移，内容净静止、只合成。
+    // 平面区容器右缘=fold；下层页揭示容器左缘=fold+band，压在真页之上显示目标页。
+    const flatMask = (el, inner) => {
+      el.style.transform = `translate3d(${fold - W}px,0,0) skewY(${skew}deg)`;
+      if (inner) inner.style.transform = `skewY(${-skew}deg) translate3d(${W - fold}px,0,0)`;
+    };
     if (dir > 0) {
-      stage.style.clipPath = flatPoly;
-      layers.mainChrome.style.clipPath = flatPoly;
+      const under = snap.layers.under;
+      under.style.transform = `translate3d(${fold + band}px,0,0) skewY(${skew}deg)`;
+      under.firstElementChild.style.transform = `skewY(${-skew}deg) translate3d(${-(fold + band)}px,0,0)`;
+      flatMask(layers.mainChrome, layers.mainChrome.firstElementChild);
     } else {
-      snap.layers.flat.style.clipPath = flatPoly;
+      flatMask(snap.layers.flat, snap.layers.flat.firstElementChild);
     }
-    // 背面镜像：源区 [fold, W] 仿射压进卷带 [fold, fold+band] 并反转，页眉页脚一起镜像
+    // 背面镜像：源区 [fold, W] 仿射压进卷带 [fold, fold+band] 并反转，页眉页脚一起镜像；
+    // 外层容器位移+缩放裁出卷带，内层反解保持净映射与旧版一致
     const srcSpan = Math.max(1, W - fold);
     const a = -band / srcSpan;
     const b = fold + W * band / srcSpan;
     const back = snap.layers.back;
-    back.style.clipPath = bandPoly;
-    back.firstElementChild.style.transform = `translate3d(${b}px,0,0) skewY(${skew}deg) scaleX(${a})`;
+    back.style.transform = `translate3d(${fold}px,0,0) skewY(${skew}deg) scaleX(${band / W})`;
+    back.firstElementChild.style.transform =
+      `scaleX(${W / band}) skewY(${-skew}deg) translate3d(${-fold}px,0,0) translate3d(${b}px,0,0) skewY(${skew}deg) scaleX(${a})`;
     layers.backGrad.style.transform = `translate3d(${fold}px,0,0) skewY(${skew}deg) scaleX(${band / 110})`;
     layers.shadow.style.transform = `translate3d(${fold + band}px,0,0) skewY(${skew}deg)`;
     layers.flatShade.style.transform = `translate3d(${fold - 34}px,0,0) skewY(${skew}deg)`;
@@ -1478,7 +1529,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       anim.layers.topOverlay.remove();
     }
     if (stage) { stage.style.clipPath = ''; stage.style.transform = ''; }
-    root.classList.remove('curling', 'curl-committing');
+    root.classList.remove('curling', 'curl-committing', 'curl-sim');
     anim = { phase: 'idle', dir: 0, dx: 0, dragY: 0, snap: null, layers: null, raf: 0, tweenDone: null };
   }
   function cancelAnim() {
