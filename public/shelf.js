@@ -405,7 +405,6 @@ export function createShelf(ctx) {
           <div class="hero-slide" data-hero="${b.id}">
             <div class="hero-cover-box">
               <button class="hero-cover-wrap" data-book="${b.id}">${coverHtml(b, 'hero')}</button>
-              <button class="round-btn hero-more" data-more="${b.id}" aria-label="更多">···</button>
             </div>
             <div class="hero-title">${esc(b.title)}</div>
             <div class="hero-sub">${esc(b.author || '佚名')} · 已读 ${progressText(b) === '未读过' ? '0%' : progressText(b)}</div>
