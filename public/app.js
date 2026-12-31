@@ -134,7 +134,7 @@ function toast(msg) {
   setTimeout(() => el.remove(), 2200);
 }
 function persistSettings() { localStorage.setItem('jingpaiSettings', JSON.stringify(settings)); }
-const APP_VERSION = '1.0.14';
+const APP_VERSION = '1.0.17';
 function applyAppearance() {
   const dark = settings.appearance === 'dark' ||
     (settings.appearance === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
@@ -1132,12 +1132,13 @@ const READER_THEMES = [
   { bg: '#2b2b2b', name: '深色' },
 ];
 const ANIM_NAMES = { simulation: '经典仿真', slide: '滑动', cover: '覆盖', none: '无动画' };
+const thumbLeft = pct => `calc(24px + (100% - 48px) * ${pct / 100})`; // 圆钮不溢出滑杆两端
 function bigSlider(id, left, right, min, max, step, value, thumbText) {
   const pct = (value - min) / (max - min) * 100;
   return `<div class="big-slider" id="${id}Wrap">
     <span class="bs-left">${left}</span>
     <input type="range" id="${id}" min="${min}" max="${max}" step="${step}" value="${value}">
-    <span class="bs-thumb" id="${id}Thumb" style="left:${pct}%">${thumbText}</span>
+    <span class="bs-thumb" id="${id}Thumb" style="left:${thumbLeft(pct)}">${thumbText}</span>
     <span class="bs-right">${right}</span>
   </div>`;
 }
@@ -1146,7 +1147,7 @@ function bindBigSlider(id, fmt, onInput) {
   const thumb = document.querySelector('#' + id + 'Thumb');
   const sync = () => {
     const pct = (input.value - input.min) / (input.max - input.min) * 100;
-    thumb.style.left = pct + '%';
+    thumb.style.left = thumbLeft(pct);
     thumb.textContent = fmt(Number(input.value));
   };
   input.oninput = () => { sync(); onInput(Number(input.value)); };
@@ -1649,7 +1650,17 @@ shelf = createShelf({
       return;
     } catch {}
   }
-  shelf.init().catch(e => console.error('书架初始化失败', e));
+  shelf.init().catch(e => {
+    // 启动失败兜底：给重试入口，不白屏、不误报没书
+    console.error('书架初始化失败', e);
+    const app = $('#app');
+    if (app && !app.innerHTML.trim()) {
+      app.innerHTML = `<div class="shelf home-page"><div class="shelf-scroll">
+        <div class="shelf-empty"><h1>打开失败</h1>
+        <p>书还在，只是这次没打开。<br>点重试，或关掉 App 重新打开。</p>
+        <button class="primary-btn" onclick="location.reload()">重试</button></div></div></div>`;
+    }
+  });
 })();
 
 // 供本地自动化测试读取状态（不影响正常使用）

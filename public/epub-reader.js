@@ -609,15 +609,28 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       body.scrollTop = max > 0 ? within * max : 0;
     }
   }
-  function scrollToPage(p) {
-    page = Math.max(0, Math.min(pageCount - 1, p));
-    const doc = iframe.contentDocument;
+  // 多栏末页切字根因：Chrome 的 scrollWidth 不计 html 右内边距，实测整章
+  // scrollWidth = 页数*屏宽 - 右边距，末页目标 scrollLeft 超出可滚动上限被钳住，
+  // 整页右移一个边距、行尾字出屏（真机每章最后一页都切）。foliate-js 靠展开
+  // iframe 整章宽+容器滚动避开钳制；这里等效补偿：钳住多少，body 就用
+  // transform 补多少，只动合成层、不改分页。
+  let scrollComp = 0;
+  function scrollDocToPage(doc, p, W) {
     const rtl = getComputedStyle(doc.documentElement).direction === 'rtl'
       || getComputedStyle(doc.body).writingMode?.includes('vertical');
-    const x = page * body.clientWidth;
+    const x = p * W;
+    if (doc.body) doc.body.style.transform = '';
     // Chrome 对 RTL/竖排多栏用负 scrollLeft
     doc.documentElement.scrollLeft = rtl ? -x : x;
     if (doc.body) doc.body.scrollLeft = rtl ? -x : x;
+    const actual = Math.abs(doc.documentElement.scrollLeft);
+    const comp = Math.max(0, x - actual);
+    if (doc.body && comp > 0.5) doc.body.style.transform = `translateX(${rtl ? comp : -comp}px)`;
+    return comp;
+  }
+  function scrollToPage(p) {
+    page = Math.max(0, Math.min(pageCount - 1, p));
+    scrollComp = scrollDocToPage(iframe.contentDocument, page, body.clientWidth);
     within = pageCount > 1 ? page / (pageCount - 1) : 0;
   }
   function gotoElement(el) {
@@ -630,8 +643,8 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       const rtl = getComputedStyle(de).direction === 'rtl'
         || getComputedStyle(doc.body).writingMode?.includes('vertical');
       const pageW = body.clientWidth;
-      const x = rtl ? Math.abs(de.scrollLeft) + (pageW - rect.right) + margin()
-         : de.scrollLeft + rect.left;
+      const x = rtl ? Math.abs(de.scrollLeft) + scrollComp + (pageW - rect.right) + margin()
+         : de.scrollLeft + scrollComp + rect.left;
       scrollToPage(Math.floor(Math.max(0, x) / pageW));
     } else {
       const rect = el.getBoundingClientRect();
@@ -820,7 +833,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     if (!doc) return;
     unwrapMarks(doc, 'mark.cl-hl');
     applyAnnotationsToDoc(doc, sectionIndex);
-    clearSnapshots(); // 卷页克隆页也要带最新划线
+    clearSnapshots(true); // 卷页克隆页也要带最新划线，淘汰克隆池
     schedulePrebuild();
   }
 
@@ -889,7 +902,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const mark = wrapRange(doc, range, 'cl-search');
     if (mark) gotoElement(mark);
     report();
-    clearSnapshots(); schedulePrebuild();
+    clearSnapshots(true); schedulePrebuild();
     return true;
   }
 
@@ -1253,9 +1266,48 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
       bf.disabled = loaded;
     } catch {}
   }
+  // 克隆池：同章克隆 iframe 按 holder+章节+设置复用，翻页只改 scrollLeft 定位，
+  // 不再每页序列化+解析整章（实测节流4x每页重建约1.1s、快翻要等1.4s，是真机卡顿主源；
+  // foliate-js 同理单 iframe 整章复用、拖动只滚容器）。每章每方向最多建一次，
+  // 跨章后下层克隆正是新章文档，继续复用给下一页。
+  const clonePool = new Map(); // `${holder}|${section}|${sig}` -> wrap
+  function pruneClonePool() {
+    const sig = settingsSig();
+    for (const [k, wrap] of clonePool) {
+      const [, sec, s] = k.split('|');
+      if (s !== sig || Math.abs(Number(sec) - sectionIndex) > 1 || !wrap.isConnected) {
+        wrap.remove(); clonePool.delete(k);
+      }
+    }
+  }
   // 克隆一页：同章克隆当前文档序列化，相邻章用同一套 sectionHtml+叠加层构建；
   // 加载后滚到目标页。返回 wrapper（iframe+页眉页脚），info 被补全 page/pageCount/fullbleed。
   async function cloneFrame(info, { back = false, holder = 'top' } = {}) {
+    pruneClonePool();
+    const poolKey = `${holder}|${info.section}|${settingsSig()}`;
+    const pooled = clonePool.get(poolKey);
+    if (pooled?.isConnected) {
+      const doc = pooled.querySelector('iframe')?.contentDocument;
+      if (doc?.body) {
+        info.fullbleed = !!pooled._fullbleed;
+        if (!info.pageCount) info.pageCount = pooled._pageCount || 1;
+        if (info.page < 0) info.page = info.pageCount - 1;
+        applyAnnotationsToDoc(doc, info.section);
+        if (!info.fullbleed && cur.mode === 'paginated') {
+          scrollDocToPage(doc, info.page, Math.max(1, body.clientWidth));
+        }
+        pooled.style.background = cur.bg || '#ececea';
+        pooled.style.visibility = 'hidden';
+        pooled.style.transform = '';
+        if (pooled.firstElementChild) pooled.firstElementChild.style.transform = '';
+        const chrome = pooled.querySelector('.curl-chrome');
+        if (chrome) updateChrome(pooled, info);
+        else pooled.firstElementChild.appendChild(chromeEl(info));
+        pooled._info = info;
+        return pooled;
+      }
+      pooled.remove(); clonePool.delete(poolKey);
+    }
     const wrap = document.createElement('div');
     wrap.className = 'curl-layer';
     wrap.style.background = cur.bg || '#ececea';
@@ -1297,15 +1349,13 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const W = Math.max(1, body.clientWidth);
     if (!info.pageCount) info.pageCount = info.fullbleed ? 1 : Math.max(1, Math.round(doc.documentElement.scrollWidth / W));
     if (info.page < 0) info.page = info.pageCount - 1;
-    if (!info.fullbleed && cur.mode === 'paginated') {
-      const rtl = getComputedStyle(doc.documentElement).direction === 'rtl'
-        || getComputedStyle(doc.body).writingMode?.includes('vertical');
-      const x = info.page * W;
-      doc.documentElement.scrollLeft = rtl ? -x : x;
-      if (doc.body) doc.body.scrollLeft = rtl ? -x : x;
-    }
+    if (!info.fullbleed && cur.mode === 'paginated') scrollDocToPage(doc, info.page, W);
     inner.appendChild(chromeEl(info));
     wrap._info = info;
+    wrap._pageCount = info.pageCount;
+    wrap._fullbleed = info.fullbleed;
+    wrap._pooled = true;
+    clonePool.set(poolKey, wrap);
     return wrap;
   }
   function fillBackText(inner, doc) {
@@ -1313,8 +1363,17 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
     const frag = document.createDocumentFragment();
     let count = 0, node;
+    const parentRect = new Map();
     while ((node = walker.nextNode()) && count < 500) {
       if (!node.textContent.trim()) continue;
+      // 只算可见页的段落：整章逐节点 getClientRects 是预建长任务之一，
+      // 先用父元素 rect 粗筛（跨栏段落 rect 横跨多页，仍会进细算，不漏行）
+      const parent = node.parentElement;
+      if (parent && parent !== doc.body) {
+        if (!parentRect.has(parent)) parentRect.set(parent, parent.getBoundingClientRect());
+        const pr = parentRect.get(parent);
+        if (pr.right < -4 || pr.left > W || pr.bottom < -4 || pr.top > H) continue;
+      }
       const range = doc.createRange();
       range.selectNodeContents(node);
       const rects = range.getClientRects();
@@ -1371,15 +1430,33 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const resolvedTarget = (layers.under || layers.flat || layers.side)?._info || target;
     const snap = { key, dir, targetInfo: resolvedTarget, currentInfo: curInfo, layers };
     const old = snapCache.get(dir);
-    if (old && old !== snap) Object.values(old.layers).forEach(el => el.remove());
+    if (old && old !== snap) releaseSnap(old, new Set(Object.values(layers)));
+    // 池中克隆被本快照复用定位后，另一方向旧快照若引用同一层就失效（滚动位置已变）
+    const other = snapCache.get(-dir);
+    if (other && Object.values(other.layers).some(el => Object.values(layers).includes(el))) {
+      releaseSnap(other, new Set(Object.values(layers)));
+      snapCache.delete(-dir);
+    }
     snapCache.set(dir, snap);
     return snap;
   }
-  function clearSnapshots() {
+  // 释放快照：池中克隆层只隐藏留复用（搬/删都会重载），背面纸面层直接删
+  function releaseSnap(snap, keep = new Set()) {
+    Object.values(snap.layers).forEach(el => {
+      if (keep.has(el)) return;
+      if (el._pooled) { el.style.visibility = 'hidden'; el.style.transform = ''; }
+      else el.remove();
+    });
+  }
+  function clearSnapshots(evictPool = false) {
     prebuildToken++;
     clearTimeout(prebuildTimer);
-    for (const snap of snapCache.values()) Object.values(snap.layers).forEach(el => el.remove());
+    for (const snap of snapCache.values()) releaseSnap(snap);
     snapCache.clear();
+    if (evictPool) {
+      for (const wrap of clonePool.values()) wrap.remove();
+      clonePool.clear();
+    } else pruneClonePool();
   }
   function schedulePrebuild() {
     if (destroyed || cur.mode !== 'paginated' || pageAnimMode() === 'none' || isFixed(sectionIndex)) return;
@@ -1388,9 +1465,9 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     const sec = sectionIndex, pg = page;
     prebuildTimer = setTimeout(async () => {
       for (const dir of [1, -1]) {
-        // 预建克隆是长任务（序列化+解析整章）：下一页空闲450ms建，上一页4秒空闲后建，
+        // 预建克隆是长任务（序列化+解析整章）：下一页空闲120ms建（克隆池复用只定位+背面文字），上一页1.5秒空闲后建，
         // 不抢翻页后紧接着的拖动帧（照 Readest 拖动中不预载相邻章）
-        if (dir < 0) await new Promise(r => setTimeout(r, 4000));
+        if (dir < 0) await new Promise(r => setTimeout(r, 1500));
         if (snapCache.get(dir)?.key === snapKey(dir)) continue;
         if (token !== prebuildToken || destroyed || anim.phase !== 'idle') return;
         if (sectionIndex !== sec || page !== pg || !canTurn(dir)) continue;
@@ -1398,7 +1475,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
         if (!t || isFixed(t.section)) continue;
         try { await buildSnapshot(dir); } catch {}
       }
-    }, 450);
+    }, 120);
   }
   async function ensureSnapshot(dir) {
     const hit = snapCache.get(dir);
@@ -1843,7 +1920,7 @@ export async function createEpubReader({ root, body, buffer, settings, saved, on
     destroy() {
       destroyed = true;
       cancelAnim();
-      clearSnapshots();
+      clearSnapshots(true);
       snapHolders?.under.remove();
       snapHolders?.top.remove();
       closePopup(); closeZoom();

@@ -197,6 +197,9 @@ const cont = await page.evaluate(() => document.body.innerText.replace(/\s+/g, '
 ok(cont.includes('继续阅读') && cont.includes('斗破苍穹'), '阅读返回进来处详情', cont.slice(0, 100));
 
 /* 样本 EPUB 阅读 + 下拉书签 */
+// 详情页无底栏（照 Reeden），先返回再进书架
+await page.evaluate(() => document.querySelector('#detailBack')?.click());
+await sleep(600);
 await page.evaluate(() => document.querySelector('[data-nav="shelf"]')?.click());
 await sleep(900);
 const capsule = await page.evaluate(() => document.querySelector('#continueCapsule')?.innerText.replace(/\s+/g, ' ') || '');

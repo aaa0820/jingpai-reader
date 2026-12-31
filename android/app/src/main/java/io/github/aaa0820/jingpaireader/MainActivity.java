@@ -2,16 +2,33 @@ package io.github.aaa0820.jingpaireader;
 
 import android.os.Bundle;
 import android.view.KeyEvent;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
 
 import androidx.activity.OnBackPressedCallback;
 
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 
 public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(JingpaiNativePlugin.class);
         super.onCreate(savedInstanceState);
+        // 引用原文件阅读：拦截 /__jingpai_ref__/<token>，流式返回原文件本体，
+        // 其余请求照常走 Capacitor 本地服务器（桥接/页面资源不受影响）。
+        if (getBridge() != null && getBridge().getWebView() != null) {
+            getBridge().getWebView().setWebViewClient(new BridgeWebViewClient(getBridge()) {
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    WebResourceResponse ref = JingpaiNativePlugin.handleRefRequest(
+                            MainActivity.this, request.getUrl());
+                    if (ref != null) return ref;
+                    return super.shouldInterceptRequest(view, request);
+                }
+            });
+        }
         // 系统返回键/手势返回统一交给前端（关弹窗/回进来处/首页双击退出）
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override

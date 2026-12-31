@@ -1,9 +1,12 @@
-// 书架 + 本地导入（网页原型）：文件存 IndexedDB，刷新后书架/进度/书签笔记都还在。
+// 书架 + 本地导入：安卓 App 内只引用原文件（SAF 持久授权，不复制本体、不占双份空间），
+// 书记录存 Uri/相对路径/大小/修改时间/抽样指纹；旧版复制进 App 的书继续可读，
+// 重新导入匹配上后转引用再删副本。网页原型无持久文件授权，文件存 IndexedDB。
+// 刷新后书架/进度/书签笔记都还在。
 // 分类体系与导入解析复用云端书库已实测逻辑（classify.js 同源副本；epub 读 OPF、
 // txt 解析文件名、pdf 用 PDF.js 取首页封面）。600 本量级：元数据与文件分仓，
 // 封面懒加载、列表分页渲染，导入逐本解析带进度、单本失败不中断整批。
 import { CATEGORIES, classifyBook, parseFilename, normKey, pinyinInitials } from './classify.js';
-import { isNative, pickBooks, nativeFileBlob, deleteNativeFile, cleanupOrphans, onImportProgress } from './native.js';
+import { isNative, pickBooks, nativeReadRange, nativeRefBlob, nativeCheckRefs, nativeFileBlob, deleteNativeFile, cleanupOrphans, onImportProgress, nativeSaveTextFile } from './native.js';
 import { fixFontBlob } from './font-fix.js';
 
 const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -57,43 +60,57 @@ function pinyinOf(text) {
 }
 
 /* ---------- 导入解析（复用云端书库逻辑） ---------- */
-async function unzipEntries(buf) {
-  const dv = new DataView(buf);
-  const u8 = new Uint8Array(buf);
+// ZIP 区间读：只读尾部中央目录 + 需要的条目（OPF/封面），不整本读入。
+// readRange(offset, length) -> ArrayBuffer；引用文件走原生区间读，网页 File 走 slice。
+async function zipReader(size, readRange) {
+  const tailLen = Math.min(size, 66000 + 22);
+  const tail = await readRange(size - tailLen, tailLen);
+  const dv = new DataView(tail);
+  const u8 = new Uint8Array(tail);
   let eocd = -1;
-  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 66000); i--) {
+  for (let i = tail.byteLength - 22; i >= 0; i--) {
     if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
   }
   if (eocd < 0) throw new Error('不是有效的 EPUB/ZIP');
   const count = dv.getUint16(eocd + 10, true);
-  let off = dv.getUint32(eocd + 16, true);
+  const cdSize = dv.getUint32(eocd + 12, true);
+  const cdOff = dv.getUint32(eocd + 16, true);
+  const cd = await readRange(cdOff, cdSize);
+  const cdv = new DataView(cd);
+  const cu8 = new Uint8Array(cd);
   const entries = new Map();
   const dec = new TextDecoder();
-  for (let n = 0; n < count; n++) {
-    if (dv.getUint32(off, true) !== 0x02014b50) break;
-    const method = dv.getUint16(off + 10, true);
-    const compSize = dv.getUint32(off + 20, true);
-    const size = dv.getUint32(off + 24, true);
-    const nameLen = dv.getUint16(off + 28, true);
-    const extraLen = dv.getUint16(off + 30, true);
-    const commentLen = dv.getUint16(off + 32, true);
-    const localOff = dv.getUint32(off + 42, true);
-    const name = dec.decode(u8.subarray(off + 46, off + 46 + nameLen));
-    entries.set(name, { method, compSize, size, localOff });
+  let off = 0;
+  for (let n = 0; n < count && off + 46 <= cd.byteLength; n++) {
+    if (cdv.getUint32(off, true) !== 0x02014b50) break;
+    const method = cdv.getUint16(off + 10, true);
+    const compSize = cdv.getUint32(off + 20, true);
+    const entrySize = cdv.getUint32(off + 24, true);
+    const nameLen = cdv.getUint16(off + 28, true);
+    const extraLen = cdv.getUint16(off + 30, true);
+    const commentLen = cdv.getUint16(off + 32, true);
+    const localOff = cdv.getUint32(off + 42, true);
+    const name = dec.decode(cu8.subarray(off + 46, off + 46 + nameLen));
+    entries.set(name, { method, compSize, size: entrySize, localOff });
     off += 46 + nameLen + extraLen + commentLen;
   }
   async function read(name) {
     const e = entries.get(name);
     if (!e) return null;
-    const nameLen = dv.getUint16(e.localOff + 26, true);
-    const extraLen = dv.getUint16(e.localOff + 28, true);
+    const head = await readRange(e.localOff, 30);
+    const hdv = new DataView(head);
+    const nameLen = hdv.getUint16(26, true);
+    const extraLen = hdv.getUint16(28, true);
     const start = e.localOff + 30 + nameLen + extraLen;
-    const comp = u8.subarray(start, start + e.compSize);
+    const comp = new Uint8Array(await readRange(start, e.compSize));
     if (e.method === 0) return comp.slice().buffer;
     const stream = new Blob([comp]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
     return await new Response(stream).arrayBuffer();
   }
   return { entries, read };
+}
+async function unzipEntries(buf) {
+  return zipReader(buf.byteLength, async (off, len) => buf.slice(off, off + len));
 }
 const xmlText = (doc, tag) => doc.getElementsByTagName(tag)[0]?.textContent?.trim() || '';
 function resolvePath(base, href) {
@@ -116,8 +133,7 @@ async function thumbBlob(blob, maxW = 400) {
     return await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.82)) || blob;
   } catch { return blob.size < 1_500_000 ? blob : null; }
 }
-async function parseEpub(file, buf) {
-  const zip = await unzipEntries(buf);
+async function parseEpub(file, zip) {
   const dec = new TextDecoder();
   const containerBuf = await zip.read('META-INF/container.xml');
   if (!containerBuf) throw new Error('EPUB 里找不到 container.xml');
@@ -173,8 +189,20 @@ async function parsePdf(file, buf) {
   await doc.destroy().catch(() => {});
   return { title, author, description: '', subjects: [], coverBlob, pages };
 }
-async function sha256Hex(buf) {
+// 抽样指纹：大小 + 头/中/尾各 64KB 的 SHA-256。600 本约 10GB 不全量读，
+// 每本只读约 192KB；改名副本内容相同仍能去重。取舍：极小概率抽样外内容不同
+// 却同大小同抽样会被误判重复，精排书实际不会撞；真撞了改文件名大小也救不了，
+// 需手动删旧记录再导入（预览里会明说重复跳过）。
+async function fingerprintOf(size, readRange) {
   try {
+    const CH = 65536;
+    const starts = [...new Set([0, Math.max(0, Math.floor(size / 2 - CH / 2)), Math.max(0, size - CH)])];
+    const parts = [new TextEncoder().encode(String(size) + ':')];
+    for (const st of starts) parts.push(new Uint8Array(await readRange(st, Math.min(CH, size - st))));
+    const total = parts.reduce((a, x) => a + x.length, 0);
+    const buf = new Uint8Array(total);
+    let o = 0;
+    for (const x of parts) { buf.set(x, o); o += x.length; }
     const hash = await crypto.subtle.digest('SHA-256', buf);
     return [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('');
   } catch { return ''; }
@@ -202,6 +230,94 @@ export function createShelf(ctx) {
 
   const filesOf = bookId => fileMetas.filter(f => f.bookId === bookId)
     .sort((a, b) => ({ epub: 0, txt: 1, pdf: 2 }[a.format] - { epub: 0, txt: 1, pdf: 2 }[b.format]) || b.addedAt - a.addedAt);
+  // 文件来源：ref=引用原文件（不占 App 空间）/ copy=旧版复制进 App / web=网页本地
+  const sourceOf = f => f?.source || (f?.refUri ? 'ref' : f?.nativePath ? 'copy' : 'web');
+  const sourceLabel = f => sourceOf(f) === 'ref' ? '引用原文件'
+    : sourceOf(f) === 'copy' ? 'App 内副本（旧版）' : '网页本地';
+  const bookMissing = b => filesOf(b.id).some(f => sourceOf(f) === 'ref' && f.missing);
+  async function fileBlob(meta) {
+    if (sourceOf(meta) === 'ref') return nativeRefBlob(meta.refUri, meta.name);
+    if (sourceOf(meta) === 'copy') return nativeFileBlob(meta.nativePath);
+    return idbGet('fileData', meta.id);
+  }
+  async function markMissing(meta, missing) {
+    if (!!meta.missing === !!missing) return;
+    meta.missing = !!missing;
+    await idbPut('fileMeta', meta).catch(() => {});
+  }
+  // 批量查引用原文件还在不在；书不消失，只标丢失等重新关联
+  async function checkMissingRefs() {
+    if (!isNative()) return [];
+    const refs = fileMetas.filter(f => sourceOf(f) === 'ref' && f.refUri);
+    if (!refs.length) return [];
+    let missing = [];
+    try { missing = await nativeCheckRefs(refs.map(f => f.refUri)); }
+    catch { return []; }
+    const missSet = new Set(missing);
+    let changed = false;
+    for (const f of refs) {
+      if (!!f.missing !== missSet.has(f.refUri)) { await markMissing(f, missSet.has(f.refUri)); changed = true; }
+    }
+    if (changed && ['home', 'shelf', 'detail'].includes(view.name)) show(view, { replace: true });
+    return missing;
+  }
+  // 重新关联：重选文件夹/文件，按文件名+大小（或相对路径）对上丢失的引用，
+  // 进度/书签/笔记都在书记录里，关联成功直接恢复阅读。
+  async function relinkMissing(book, meta, folder) {
+    if (!isNative()) return ctx.toast('请在 App 内重新选择原文件');
+    let picked;
+    try { picked = await pickBooks(folder); }
+    catch (e) { return ctx.toast('选择失败：' + (e.message || e)); }
+    const cands = picked.files || [];
+    if (!cands.length) return;
+    const matchFor = m => cands.find(c => c.relativePath && m.relativePath && c.relativePath === m.relativePath && c.size === m.size)
+      || cands.find(c => c.name === m.name && c.size === m.size)
+      || cands.find(c => c.name === m.name);
+    let fixed = 0;
+    const targets = fileMetas.filter(f => sourceOf(f) === 'ref' && (f.missing || f.id === meta?.id));
+    for (const m of targets) {
+      const c = matchFor(m);
+      if (!c) continue;
+      m.refUri = c.uri; m.relativePath = c.relativePath || c.name;
+      m.lastModified = c.lastModified || m.lastModified; m.size = c.size || m.size;
+      m.missing = false;
+      await idbPut('fileMeta', m);
+      fixed++;
+    }
+    if (!fixed && !folder && cands.length === 1 && meta) {
+      // 单选文件就是明确指定这本书的新位置，名字变了也认
+      const c = cands[0];
+      meta.source = 'ref'; meta.refUri = c.uri; meta.relativePath = c.relativePath || c.name;
+      meta.name = c.name; meta.size = c.size || meta.size;
+      meta.lastModified = c.lastModified || 0; meta.missing = false;
+      delete meta.nativePath;
+      await idbPut('fileMeta', meta);
+      fixed = 1;
+    }
+    await reload();
+    if (fixed) {
+      ctx.toast(`已重新关联 ${fixed} 本，进度都在`);
+      closeSheet();
+      if (book) openBookFile(book, meta?.format);
+      else show(view, { replace: true });
+    } else {
+      ctx.toast('没对上：选的文件夹里找不到同名同大小的书');
+    }
+  }
+  function missingSheet(book, meta) {
+    openSheet(`
+      <div class="sheet-title">原文件找不到了</div>
+      <p class="sheet-note">《${esc(book.title)}》引用的是原文件（${esc(meta.relativePath || meta.name)}），
+      它可能被移动、删除，或授权失效了。书和进度、书签、笔记都还在，
+      重新选一下原文件所在的文件夹就能恢复。</p>
+      <button class="sheet-item" data-act="folder">重新选择文件夹</button>
+      <button class="sheet-item" data-act="file">重新选择这个文件</button>
+      <button class="sheet-item cancel" data-act="cancel">先不了</button>`, wrap => {
+      wrap.querySelector('[data-act="folder"]').onclick = () => relinkMissing(book, meta, true);
+      wrap.querySelector('[data-act="file"]').onclick = () => relinkMissing(book, meta, false);
+      wrap.querySelector('[data-act="cancel"]').onclick = closeSheet;
+    });
+  }
   // 读过判定：lastReadAt / 进度更新时间 / 有进度 / 有阅读统计或笔记，任一算读过
   // （旧数据可能只有 progress 或统计，lastReadAt 没写上，不能把读过的书过滤掉）
   const readAtOf = b => {
@@ -242,6 +358,11 @@ export function createShelf(ctx) {
           if (!blob) return;
           const url = URL.createObjectURL(blob);
           coverUrls.set(id, url);
+          // 600 本封面 blob URL 不无限攒：超 160 张释放最旧的（已显示的图浏览器已解码，不破图）
+          while (coverUrls.size > 160) {
+            const [oldId, oldUrl] = coverUrls.entries().next().value;
+            coverUrls.delete(oldId); URL.revokeObjectURL(oldUrl);
+          }
           img.src = url; img.classList.add('loaded');
         }).catch(() => {});
       }
@@ -262,13 +383,13 @@ export function createShelf(ctx) {
     <div class="book-card" data-book="${b.id}" role="button" tabindex="0">
       ${coverHtml(b)}
       <span class="bc-title">${esc(b.title)}</span>
-      <span class="bc-foot"><span class="bc-progress">${progressText(b)}</span></span>
+      <span class="bc-foot"><span class="bc-progress">${progressText(b)}</span>${bookMissing(b) ? '<span class="bc-missing">原文件丢失</span>' : ''}</span>
     </div>`;
   const bookRow = b => `
     <div class="book-row" data-book="${b.id}" role="button" tabindex="0">
       ${coverHtml(b, 'small')}
       <span class="br-main"><span class="bc-title">${esc(b.title)}</span>
-      <span class="bc-sub">${esc(b.author || '佚名')} · ${esc(catLabel(b))} · ${filesOf(b.id).map(f => f.format.toUpperCase()).join('/')}</span>
+      <span class="bc-sub">${esc(b.author || '佚名')} · ${esc(catLabel(b))} · ${filesOf(b.id).map(f => f.format.toUpperCase()).join('/')}${bookMissing(b) ? ' · 原文件丢失' : ''}</span>
       ${b.progress?.percent ? `<span class="br-bar"><i style="width:${Math.min(100, b.progress.percent)}%"></i></span>` : ''}</span>
       <span class="bc-progress">${progressText(b)}</span>
     </div>`;
@@ -335,7 +456,10 @@ export function createShelf(ctx) {
         closeSheet(); show(view);
       };
       wrap.querySelector('[data-act="delete"]').onclick = async () => {
-        if (!confirm(`删除《${book.title}》？文件和进度都会删掉。`)) return;
+        const hasRef = filesOf(book.id).some(f => sourceOf(f) === 'ref');
+        if (!confirm(hasRef
+          ? `删除《${book.title}》？只删书架记录和进度，不删原文件。`
+          : `删除《${book.title}》？文件和进度都会删掉。`)) return;
         await deleteBook(book);
         closeSheet();
         ctx.toast('已删除');
@@ -345,7 +469,12 @@ export function createShelf(ctx) {
   }
   async function deleteBook(book) {
     const files = filesOf(book.id);
-    for (const f of files) { await idbDel('fileMeta', f.id); await idbDel('fileData', f.id); if (f.nativePath) await deleteNativeFile(f.nativePath); }
+    for (const f of files) {
+      await idbDel('fileMeta', f.id);
+      await idbDel('fileData', f.id);
+      // 只删旧版 App 内副本；引用原文件绝不删
+      if (sourceOf(f) === 'copy' && f.nativePath) await deleteNativeFile(f.nativePath);
+    }
     await idbDel('covers', book.id);
     await idbDel('books', book.id);
     localStorage.removeItem(`jingpaiData:${book.id}`);
@@ -400,10 +529,10 @@ export function createShelf(ctx) {
         <span>继续阅读 · ${progressText(lastReadBook())}</span></span>
         <span class="cc-arrow">›</span>
       </button>` : ''}
-      <nav class="bottom-capsule">
+      ${opts.hideNav ? '' : `<nav class="bottom-capsule">
         ${[['home', '首页'], ['shelf', '书架'], ['stats', '统计'], ['me', '我的']].map(([n, label]) =>
           `<button data-nav="${n}" class="${active === n ? 'on' : ''}"><span class="nav-ic">${NAV_ICONS[n]}</span>${label}</button>`).join('')}
-      </nav>
+      </nav>`}
       <input type="file" id="shFileInput" accept=".epub,.txt,.pdf" multiple hidden>
       <input type="file" id="shDirInput" webkitdirectory hidden>
     </div>`;
@@ -695,13 +824,19 @@ export function createShelf(ctx) {
       const cached = JSON.parse(localStorage.getItem(key) || 'null');
       if (cached?.toc) return cached;
     } catch {}
-    let blob = file.nativePath ? await nativeFileBlob(file.nativePath).catch(() => null)
-      : await idbGet('fileData', file.id);
-    if (!blob) return null;
-    const buf = await blob.arrayBuffer();
     let meta = null;
     if (file.format === 'epub') {
-      const zip = await unzipEntries(buf);
+      // 引用文件只区间读目录/OPF/导航，不整本下载 36MB
+      let zip;
+      if (sourceOf(file) === 'ref') {
+        zip = await zipReader(file.size,
+          (off, len) => nativeReadRange(file.refUri, off, len)).catch(() => null);
+        if (!zip) return null;
+      } else {
+        const blob = await fileBlob(file).catch(() => null);
+        if (!blob) return null;
+        zip = await unzipEntries(await blob.arrayBuffer());
+      }
       const dec = new TextDecoder();
       const containerBuf = await zip.read('META-INF/container.xml');
       const opfPath = containerBuf && dec.decode(containerBuf).match(/full-path="([^"]+)"/)?.[1];
@@ -765,6 +900,9 @@ export function createShelf(ctx) {
       meta = { toc, chapters: toc.length, sections: sections.length,
         totalChars: Math.round(totalSize * 0.22), estimated: true };
     } else if (file.format === 'txt') {
+      const blob = await fileBlob(file).catch(() => null);
+      if (!blob) return null;
+      const buf = await blob.arrayBuffer();
       let text;
       try { text = new TextDecoder('utf-8', { fatal: true }).decode(buf); }
       catch { text = new TextDecoder('gbk').decode(buf); }
@@ -775,6 +913,9 @@ export function createShelf(ctx) {
       if (!toc.length) toc.push({ label: book.title, index: 0, depth: 0 });
       meta = { toc, chapters: toc.length, sections: toc.length, totalChars: text.length, estimated: false };
     } else {
+      const blob = await fileBlob(file).catch(() => null);
+      if (!blob) return null;
+      const buf = await blob.arrayBuffer();
       const pdfjs = await loadPdfjs();
       const doc = await pdfjs.getDocument({ data: buf.slice(0) }).promise;
       const toc = Array.from({ length: doc.numPages }, (_, i) => ({ label: `第 ${i + 1} 页`, index: i, depth: 0 }));
@@ -903,7 +1044,9 @@ export function createShelf(ctx) {
         <div class="chip-row">${files.map(f =>
           `<button class="chip ${f.format === readFormat ? 'on' : ''}" data-read-format="${f.format}">${f.format.toUpperCase()} · ${fmtSize(f.size)}</button>`).join('')}</div>
         <h3 class="bd-h">文件</h3>
-        ${files.map(f => `<div class="me-row"><span>${esc(f.name)}</span><span class="bc-sub">${fmtSize(f.size)}</span></div>`).join('')}
+        ${files.map(f => `<div class="me-row"><span>${esc(f.relativePath || f.name)}</span><span class="bc-sub">${sourceLabel(f)} · ${fmtSize(f.size)}${f.missing ? ' · 原文件丢失' : ''}</span></div>`).join('')}
+        ${files.some(f => sourceOf(f) === 'ref') ? '<p class="bd-note">引用原文件，不占双份空间；删掉或移动原文件，这本书就打不开，可重新选择文件夹关联回来，进度不丢。</p>' : ''}
+        ${bookMissing(b) ? '<button class="primary-btn wide" id="detailRelink">原文件找不到了，重新关联</button>' : ''}
         <button class="danger-btn" id="detailDelete">删除这本书</button>
       </section>`;
       if (tab === 'notes') return `<section class="bd-card">
@@ -947,7 +1090,7 @@ export function createShelf(ctx) {
         <div class="bd-tabs">${[['stats', '统计'], ['info', '信息'], ['notes', '笔记'], ['toc', '目录']]
           .map(([k, n]) => `<button data-tab="${k}" class="${tab === k ? 'on' : ''}">${n}</button>`).join('')}</div>
         <div id="bdPanelBody">${panelHtml()}</div>
-      </div>`, { cls: 'detail-page' });
+      </div>`, { cls: 'detail-page', hideNav: true });
       coverColor(b).then(col => {
         const head = root.querySelector('#bdHead');
         if (col && head) head.style.setProperty('--bd-color', col);
@@ -976,9 +1119,15 @@ export function createShelf(ctx) {
         await saveBook(b);
         ctx.toast('分类已改');
       };
+      root.querySelector('#detailRelink')?.addEventListener('click', () => {
+        const m = files.find(f => f.missing) || files[0];
+        missingSheet(b, m);
+      });
       const del = root.querySelector('#detailDelete');
       if (del) del.onclick = async () => {
-        if (!confirm(`删除《${b.title}》？文件和进度都会删掉。`)) return;
+        if (!confirm(files.some(f => sourceOf(f) === 'ref')
+          ? `删除《${b.title}》？只删书架记录和进度，不删原文件。`
+          : `删除《${b.title}》？文件和进度都会删掉。`)) return;
         await deleteBook(b);
         ctx.toast('已删除');
         show({ name: 'shelf' });
@@ -1000,9 +1149,20 @@ export function createShelf(ctx) {
     const files = filesOf(book.id);
     const meta = files.find(f => f.format === format) || files[0];
     if (!meta) return ctx.toast('这本书没有文件');
-    let blob = meta.nativePath ? await nativeFileBlob(meta.nativePath).catch(() => null)
-      : await idbGet('fileData', meta.id);
-    if (!blob) return ctx.toast('文件读不出来，可能已被清理');
+    let blob = null;
+    try { blob = await fileBlob(meta); }
+    catch (e) {
+      if (sourceOf(meta) === 'ref' && e.code === 'REF_MISSING') {
+        await markMissing(meta, true);
+        return missingSheet(book, meta);
+      }
+      return ctx.toast('文件读不出来：' + (e.message || e));
+    }
+    if (!blob) {
+      if (sourceOf(meta) === 'ref') { await markMissing(meta, true); return missingSheet(book, meta); }
+      return ctx.toast('文件读不出来，可能已被清理');
+    }
+    if (meta.missing) await markMissing(meta, false);
     book.lastReadAt = Date.now();
     if (!book.firstReadAt) book.firstReadAt = book.lastReadAt; // 首次开始阅读时间（我的阅读时间线用）
     saveBook(book).catch(() => {});
@@ -1015,22 +1175,48 @@ export function createShelf(ctx) {
     ctx.openReader(book, meta, blob, targetSection);
   }
 
-  /* ---------- 导入：批量/文件夹扫描 → 自动分类预览 → 确认入库 ---------- */
-  async function parseImportFile(file, nativePath = '') {
-    const format = file.name.split('.').pop().toLowerCase();
-    if (!['epub', 'txt', 'pdf'].includes(format)) throw new Error('不支持的格式');
-    const buf = nativePath ? await (await nativeFileBlob(nativePath)).arrayBuffer()
-      : await file.arrayBuffer();
-    const sha256 = await sha256Hex(buf);
-    let meta;
-    if (format === 'epub') meta = await parseEpub(file, buf);
-    else if (format === 'pdf') {
-      try { meta = await parsePdf(file, buf); }
-      catch (e) { meta = { ...parseFilename(file.name), description: '', subjects: [], coverBlob: null, parseWarn: 'PDF 解析失败：' + e.message }; }
-    } else meta = { ...parseFilename(file.name), description: '', subjects: [], coverBlob: null };
-    const c = classifyBook({ ...meta, filename: file.name });
+  /* ---------- 导入：批量/文件夹扫描 → 自动分类预览 → 确认入库 ----------
+     安卓只引用原文件：解析只区间读（抽样指纹+OPF/封面条目），不整本读、不复制。
+     网页原型无持久授权，仍把 File 存 IndexedDB（来源标 web）。 */
+  function importReader(desc) {
+    if (desc.ref) {
+      const { uri, name } = desc.ref;
+      return {
+        size: desc.ref.size || 0,
+        readRange: (off, len) => nativeReadRange(uri, off, len),
+        readAll: async () => (await nativeRefBlob(uri, name)).arrayBuffer(),
+      };
+    }
+    const f = desc.file;
     return {
-      key: uid(), file, nativePath, format, sha256,
+      size: f.size,
+      readRange: (off, len) => f.slice(off, off + len).arrayBuffer(),
+      readAll: () => f.arrayBuffer(),
+    };
+  }
+  async function parseImportFile(desc) {
+    const name = desc.ref?.name || desc.file.name;
+    const size = desc.ref?.size ?? desc.file.size;
+    const format = name.split('.').pop().toLowerCase();
+    if (!['epub', 'txt', 'pdf'].includes(format)) throw new Error('不支持的格式');
+    const reader = importReader(desc);
+    const fingerprint = await fingerprintOf(size, reader.readRange);
+    let meta;
+    if (format === 'epub') {
+      const zip = await zipReader(size, reader.readRange);
+      meta = await parseEpub({ name }, zip);
+    } else if (format === 'pdf' && size <= 20 * 1024 * 1024) {
+      try { meta = await parsePdf({ name }, await reader.readAll()); }
+      catch (e) { meta = { ...parseFilename(name), description: '', subjects: [], coverBlob: null, parseWarn: 'PDF 解析失败：' + e.message }; }
+    } else if (format === 'pdf') {
+      // 大 PDF 导入时不整本读，封面/页数打开详情时再解析
+      meta = { ...parseFilename(name), description: '', subjects: [], coverBlob: null };
+    } else meta = { ...parseFilename(name), description: '', subjects: [], coverBlob: null };
+    const c = classifyBook({ ...meta, filename: name });
+    return {
+      key: uid(), desc, name, size, format, fingerprint,
+      lastModified: desc.ref?.lastModified || desc.file?.lastModified || 0,
+      relativePath: desc.ref?.relativePath || name,
       title: meta.title, author: meta.author || '', description: meta.description || '',
       subjects: meta.subjects || [], coverBlob: meta.coverBlob || null,
       coverUrl: meta.coverBlob ? URL.createObjectURL(meta.coverBlob) : '',
@@ -1039,8 +1225,8 @@ export function createShelf(ctx) {
     };
   }
   function markDuplicates() {
-    const existingSha = new Set(fileMetas.map(f => f.sha256).filter(Boolean));
-    const seenSha = new Set();
+    const seenFp = new Set();
+    const seenUri = new Set();
     const keyCount = new Map();
     for (const it of importItems) {
       if (it.state === 'error') continue;
@@ -1049,34 +1235,48 @@ export function createShelf(ctx) {
     }
     for (const it of importItems) {
       if (it.state === 'error') continue;
-      // 按内容去重（SHA-256）：改了文件名也能识别（见山式）
-      if (it.sha256 && (existingSha.has(it.sha256) || seenSha.has(it.sha256))) {
+      it.migrateFileId = '';
+      // 已有记录匹配：同 Uri / 同抽样指纹 / 旧副本同名同大小
+      const existing = fileMetas.find(f => it.desc.ref && f.refUri && f.refUri === it.desc.ref.uri)
+        || (it.fingerprint && fileMetas.find(f => f.fingerprint && f.fingerprint === it.fingerprint))
+        || fileMetas.find(f => sourceOf(f) === 'copy' && f.name === it.name && f.size === it.size);
+      if (existing && sourceOf(existing) === 'copy' && it.desc.ref) {
+        // 旧版副本 + 这次引用同一本：转引用，确认可读后删副本回收空间
+        it.state = 'migrate'; it.checked = true; it.migrateFileId = existing.id;
+      } else if (existing
+        || (it.fingerprint && seenFp.has(it.fingerprint))
+        || (it.desc.ref && seenUri.has(it.desc.ref.uri))) {
         it.state = 'duplicate'; it.checked = false;
       } else {
-        if (it.state === 'duplicate') { it.state = 'ready'; it.checked = true; }
-        if (it.sha256) seenSha.add(it.sha256);
+        if (it.state === 'duplicate' || it.state === 'migrate') { it.state = 'ready'; it.checked = true; }
+      }
+      if (it.state !== 'duplicate') {
+        if (it.fingerprint) seenFp.add(it.fingerprint);
+        if (it.desc.ref) seenUri.add(it.desc.ref.uri);
       }
       it.mergeHint = keyCount.get(normKey(it.title, it.author)) > 1 ||
         books.some(b => normKey(b.title, b.author) === normKey(it.title, it.author));
     }
   }
-  async function addFiles(fileList) {
-    const files = [...fileList].filter(f => /\.(epub|txt|pdf)$/i.test(f.name));
-    if (!files.length) return ctx.toast('没有 epub / txt / pdf 文件');
+  async function addImportDescs(descs) {
+    const list = descs.filter(d => /\.(epub|txt|pdf)$/i.test(d.ref?.name || d.file?.name || ''));
+    if (!list.length) return ctx.toast('没有 epub / txt / pdf 文件');
     const bar = root.querySelector('#importProgress');
     let done = 0;
-    for (const f of files) {
-      try { importItems.push(await parseImportFile(f, f.path || '')); }
+    for (const desc of list) {
+      const name = desc.ref?.name || desc.file.name;
+      try { importItems.push(await parseImportFile(desc)); }
       catch (e) {
-        importItems.push({ key: uid(), file: f, nativePath: f.path || '', format: f.name.split('.').pop().toLowerCase(),
-          title: parseFilename(f.name).title, author: '', top: '待确认', sub: '',
+        importItems.push({ key: uid(), desc, name, size: desc.ref?.size ?? desc.file?.size ?? 0,
+          format: name.split('.').pop().toLowerCase(),
+          title: parseFilename(name).title, author: '', top: '待确认', sub: '',
           reason: '', state: 'error', error: e.message, checked: false, coverUrl: '' });
       }
       done++;
       if (bar) {
         bar.hidden = false;
-        bar.innerHTML = `<div class="up-bar"><i style="width:${Math.round(done / files.length * 100)}%"></i></div>
-          <p class="bc-sub">正在解析 ${done} / ${files.length}：${esc(f.name)}</p>`;
+        bar.innerHTML = `<div class="up-bar"><i style="width:${Math.round(done / list.length * 100)}%"></i></div>
+          <p class="bc-sub">正在解析 ${done} / ${list.length}：${esc(name)}</p>`;
       }
       if (done % 8 === 0) await new Promise(r => setTimeout(r, 0)); // 让进度条喘气，600 本不卡死
     }
@@ -1085,14 +1285,22 @@ export function createShelf(ctx) {
   }
   async function nativePick(folder) {
     try {
-      ctx.toast('正在复制到 App 内…');
-      const files = await pickBooks(folder);
-      if (files.length) await addFiles(files);
+      ctx.toast(folder ? '正在扫描文件夹，引用原文件不复制…' : '引用原文件，不复制…');
+      const picked = await pickBooks(folder);
+      if (picked.grantFailed) {
+        ctx.toast(`有 ${picked.grantFailed} 个文件没拿到持久授权，整批导入请改选整个文件夹`);
+      }
+      if (picked.files.length) {
+        await addImportDescs(picked.files.map(ref => ({ ref })));
+      }
     } catch (e) { ctx.toast('选择文件失败：' + (e.message || e)); }
   }
   function viewImport() {
     shell('shelf', `
       <div class="list-head"><button class="back-btn" id="importBack">‹</button><h2>导入图书</h2></div>
+      <div class="import-note"><b>引用原文件，不占双份空间</b>
+        <p>书还留在你选的文件夹里，App 只记位置。删掉或移动原文件，这本书就打不开，
+        到时重新选择文件夹关联回来，进度不丢。整批导入请选整个文件夹。</p></div>
       <div class="import-drop" id="importDrop"><b>点这里选书（可多选）</b>
         <p class="bc-sub">epub / txt / pdf，先自动分类，确认后再入库</p></div>
       <button class="chip wide-chip" id="importDir">导入整个文件夹（扫描子目录）</button>
@@ -1103,26 +1311,30 @@ export function createShelf(ctx) {
     const dir = root.querySelector('#shDirInput');
     root.querySelector('#importDrop').onclick = () => isNative() ? nativePick(false) : input.click();
     root.querySelector('#importDir').onclick = () => isNative() ? nativePick(true) : dir.click();
-    input.onchange = async () => { await addFiles(input.files); input.value = ''; };
-    dir.onchange = async () => { await addFiles(dir.files); dir.value = ''; };
+    input.onchange = async () => { await addImportDescs([...input.files].map(file => ({ file }))); input.value = ''; };
+    dir.onchange = async () => { await addImportDescs([...dir.files].map(file => ({ file }))); dir.value = ''; };
     renderImportPreview();
   }
   let previewShown = PAGE_SIZE;
+  const importSummaryText = s => `导入完成：新增 ${s.added} 本 · 合并 ${s.merged} 本${
+    s.migrated ? ` · 转引用 ${s.migrated} 本` : ''} · 重复跳过 ${s.duplicate} 本 · 失败 ${s.failed} 本`;
   function renderImportPreview() {
     const box = root.querySelector('#importPreview');
     if (!box) return;
     if (!importItems.length) {
       box.innerHTML = importSummary
-        ? `<div class="import-summary">导入完成：新增 ${importSummary.added} 本 · 合并 ${importSummary.merged} 本 · 重复跳过 ${importSummary.duplicate} 本 · 失败 ${importSummary.failed} 本
+        ? `<div class="import-summary">${importSummaryText(importSummary)}
            <br><button class="primary-btn" id="impGoHome" style="margin-top:12px">去书架看看</button></div>`
         : '';
       box.querySelector('#impGoHome')?.addEventListener('click', () => show({ name: 'home' }));
       return;
     }
-    const stateText = { ready: '', duplicate: '已有相同文件，跳过', error: '解析失败', done: '✓ 已入库', merged: '✓ 已合并' };
+    const stateText = { ready: '', duplicate: '已有相同文件，跳过', error: '解析失败',
+      migrate: '旧版副本将转引用，回收空间', done: '✓ 已入库', merged: '✓ 已合并' };
     const shown = importItems.slice(0, previewShown);
+    const selectable = i => i.state === 'ready' || i.state === 'migrate';
     box.innerHTML = `
-      ${importSummary ? `<div class="import-summary">导入完成：新增 ${importSummary.added} 本 · 合并 ${importSummary.merged} 本 · 重复跳过 ${importSummary.duplicate} 本 · 失败 ${importSummary.failed} 本
+      ${importSummary ? `<div class="import-summary">${importSummaryText(importSummary)}
         <br><button class="primary-btn" id="impGoHome" style="margin-top:12px">去书架看看</button></div>` : ''}
       <div class="sh-sec-head" style="margin-top:16px"><h2>预览 ${importItems.length} 本</h2>
         <span class="bc-sub">待确认 ${importItems.filter(i => i.top === '待确认' && i.state === 'ready').length} · 重复 ${importItems.filter(i => i.state === 'duplicate').length} · 失败 ${importItems.filter(i => i.state === 'error').length}</span></div>
@@ -1135,21 +1347,21 @@ export function createShelf(ctx) {
       </div>
       <div class="preview-list">${shown.map(it => `
         <div class="preview-item" data-key="${it.key}">
-          <input type="checkbox" class="imp-check" ${it.checked ? 'checked' : ''} ${it.state !== 'ready' ? 'disabled' : ''}>
+          <input type="checkbox" class="imp-check" ${it.checked ? 'checked' : ''} ${selectable(it) ? '' : 'disabled'}>
           <div class="cover small"><div class="ct">${esc(it.title)}</div>${it.coverUrl ? `<img src="${it.coverUrl}" alt="">` : ''}</div>
           <div class="imp-fields">
-            <input class="imp-title" value="${esc(it.title)}" ${it.state !== 'ready' ? 'disabled' : ''}>
-            <input class="imp-author" value="${esc(it.author)}" placeholder="作者" ${it.state !== 'ready' ? 'disabled' : ''}>
+            <input class="imp-title" value="${esc(it.title)}" ${selectable(it) ? '' : 'disabled'}>
+            <input class="imp-author" value="${esc(it.author)}" placeholder="作者" ${selectable(it) ? '' : 'disabled'}>
             <div class="imp-row">
-              <select class="imp-cat" ${it.state !== 'ready' ? 'disabled' : ''}>${catOptions(it.top, it.sub)}</select>
-              <span class="bc-sub">${it.format.toUpperCase()} · ${fmtSize(it.file.size)}</span>
+              <select class="imp-cat" ${selectable(it) ? '' : 'disabled'}>${catOptions(it.top, it.sub)}</select>
+              <span class="bc-sub">${it.format.toUpperCase()} · ${fmtSize(it.size)}</span>
               <button class="chip imp-remove">移除</button>
             </div>
             <p class="bc-sub">${esc(it.reason)}${it.mergeHint && it.state === 'ready' ? ' · 同书多格式，将合并' : ''}${stateText[it.state] ? ' · ' + stateText[it.state] : ''}${it.error ? ' · ' + esc(it.error) : ''}</p>
           </div>
         </div>`).join('')}</div>
       ${importItems.length > shown.length ? `<button class="load-more" id="impMore">加载更多（${shown.length} / ${importItems.length}）</button>` : ''}
-      <button class="primary-btn wide" id="impCommit">确认入库（${importItems.filter(i => i.checked && i.state === 'ready').length} 本）</button>`;
+      <button class="primary-btn wide" id="impCommit">确认入库（${importItems.filter(i => i.checked && selectable(i)).length} 本）</button>`;
     const sync = () => {
       box.querySelectorAll('.preview-item').forEach(el => {
         const it = importItems.find(x => x.key === el.dataset.key);
@@ -1164,19 +1376,17 @@ export function createShelf(ctx) {
     box.querySelectorAll('.imp-remove').forEach(btn => btn.onclick = () => {
       sync();
       const key = btn.closest('.preview-item').dataset.key;
-      const removed = importItems.find(x => x.key === key);
-      if (removed?.nativePath) deleteNativeFile(removed.nativePath);
       importItems = importItems.filter(x => x.key !== key);
       markDuplicates();
       renderImportPreview();
     });
-    box.querySelector('#impSelAll').onclick = () => { sync(); importItems.forEach(i => { if (i.state === 'ready') i.checked = true; }); renderImportPreview(); };
+    box.querySelector('#impSelAll').onclick = () => { sync(); importItems.forEach(i => { if (selectable(i)) i.checked = true; }); renderImportPreview(); };
     box.querySelector('#impSelPending').onclick = () => { sync(); importItems.forEach(i => { i.checked = i.state === 'ready' && i.top === '待确认'; }); renderImportPreview(); };
     box.querySelector('#impBatchCat').onchange = e => {
       if (!e.target.value) return;
       sync();
       const [t, s] = e.target.value.split('|');
-      importItems.forEach(i => { if (i.checked && i.state === 'ready') { i.top = t; i.sub = s; } });
+      importItems.forEach(i => { if (i.checked && selectable(i)) { i.top = t; i.sub = s; } });
       renderImportPreview();
     };
     const more = box.querySelector('#impMore');
@@ -1185,45 +1395,82 @@ export function createShelf(ctx) {
     box.querySelector('#impGoHome')?.addEventListener('click', () => show({ name: 'home' }));
   }
   async function commitImport() {
-    const todo = importItems.filter(i => i.checked && i.state === 'ready');
+    const todo = importItems.filter(i => i.checked && (i.state === 'ready' || i.state === 'migrate'));
     if (!todo.length) return ctx.toast('没有要入库的书');
     const bar = root.querySelector('#importProgress');
-    const summary = { added: 0, merged: 0, duplicate: importItems.filter(i => i.state === 'duplicate').length,
+    const summary = { added: 0, merged: 0, migrated: 0,
+      duplicate: importItems.filter(i => i.state === 'duplicate').length,
       failed: importItems.filter(i => i.state === 'error').length };
     let done = 0;
     for (const it of todo) {
+      let book = null, isNew = false, meta = null;
       try {
-        const key = normKey(it.title, it.author);
-        let book = books.find(b => normKey(b.title, b.author) === key);
-        const isNew = !book;
-        if (!book) {
-          book = { id: uid(), title: it.title, author: it.author, description: it.description,
-            subjects: it.subjects, top: it.top, sub: it.sub, hasCover: !!it.coverBlob,
-            pinyin: pinyinOf(it.title) + ' ' + pinyinOf(it.author),
-            createdAt: Date.now(), lastReadAt: 0, firstReadAt: 0, progress: null };
-          books.push(book);
-          await saveBook(book);
-          if (it.coverBlob) await idbPut('covers', it.coverBlob, book.id);
-          summary.added++;
+        if (it.state === 'migrate') {
+          // 旧副本转引用：先确认原文件可读，再改记录，最后删副本回收空间
+          const existing = fileMetas.find(f => f.id === it.migrateFileId);
+          if (!existing || !it.desc.ref) throw new Error('要转引用的旧书找不到了');
+          const missing = await nativeCheckRefs([it.desc.ref.uri]);
+          if (missing.length) throw new Error('原文件读不出来，保留旧副本');
+          const oldPath = existing.nativePath;
+          Object.assign(existing, {
+            source: 'ref', refUri: it.desc.ref.uri, relativePath: it.relativePath,
+            lastModified: it.lastModified, fingerprint: it.fingerprint,
+            name: it.name, size: it.size, missing: false,
+          });
+          delete existing.nativePath;
+          await idbPut('fileMeta', existing);
+          if (oldPath) await deleteNativeFile(oldPath);
+          summary.migrated++;
+          it.state = 'merged';
         } else {
-          summary.merged++;
-          if (!book.hasCover && it.coverBlob) {
-            book.hasCover = true;
-            await saveBook(book);
-            await idbPut('covers', it.coverBlob, book.id);
+          const key = normKey(it.title, it.author);
+          book = books.find(b => normKey(b.title, b.author) === key);
+          isNew = !book;
+          if (!book) {
+            book = { id: uid(), title: it.title, author: it.author, description: it.description,
+              subjects: it.subjects, top: it.top, sub: it.sub, hasCover: !!it.coverBlob,
+              pinyin: pinyinOf(it.title) + ' ' + pinyinOf(it.author),
+              createdAt: Date.now(), lastReadAt: 0, firstReadAt: 0, progress: null };
           }
-          if (!book.description && it.description) { book.description = it.description; await saveBook(book); }
+          meta = { id: uid(), bookId: book.id, format: it.format, name: it.name,
+            size: it.size, fingerprint: it.fingerprint, lastModified: it.lastModified,
+            relativePath: it.relativePath, addedAt: Date.now(),
+            ...(it.desc.ref
+              ? { source: 'ref', refUri: it.desc.ref.uri }
+              : { source: 'web' }) };
+          // 引用模式不存本体；网页原型才存 File 到 IndexedDB
+          if (!it.desc.ref) await idbPut('fileData', it.desc.file, meta.id);
+          await idbPut('fileMeta', meta);
+          if (isNew) {
+            await saveBook(book);
+            if (it.coverBlob) await idbPut('covers', it.coverBlob, book.id);
+            books.push(book);
+            summary.added++;
+          } else {
+            if (!book.hasCover && it.coverBlob) {
+              book.hasCover = true;
+              await idbPut('covers', it.coverBlob, book.id);
+            }
+            if (!book.description && it.description) book.description = it.description;
+            await saveBook(book);
+            summary.merged++;
+          }
+          fileMetas.push(meta);
+          it.state = isNew ? 'done' : 'merged';
         }
-        const meta = { id: uid(), bookId: book.id, format: it.format, name: it.file.name,
-          size: it.file.size, sha256: it.sha256, addedAt: Date.now(),
-          ...(it.nativePath ? { nativePath: it.nativePath } : {}) };
-        if (!it.nativePath) await idbPut('fileData', it.file, meta.id);
-        await idbPut('fileMeta', meta);
-        fileMetas.push(meta);
-        it.state = isNew ? 'done' : 'merged';
       } catch (e) {
+        if (meta) {
+          await idbDel('fileMeta', meta.id).catch(() => {});
+          if (!it.desc.ref) await idbDel('fileData', meta.id).catch(() => {});
+        }
+        if (isNew && book) {
+          await idbDel('books', book.id).catch(() => {});
+          await idbDel('covers', book.id).catch(() => {});
+          books = books.filter(b => b.id !== book.id);
+        }
         it.state = 'error'; it.error = e.message; summary.failed++;
       }
+      if (it.coverUrl) { URL.revokeObjectURL(it.coverUrl); it.coverUrl = ''; }
       done++;
       if (bar) {
         bar.hidden = false;
@@ -1233,14 +1480,11 @@ export function createShelf(ctx) {
       if (done % 8 === 0) await new Promise(r => setTimeout(r, 0));
     }
     importSummary = summary;
-    // 没入库的原生暂存文件（重复/未选/失败）删掉，不占空间
-    for (const i of importItems) {
-      if (i.nativePath && i.state !== 'done' && i.state !== 'merged') await deleteNativeFile(i.nativePath);
-    }
     importItems = importItems.filter(i => i.state === 'error');
     previewShown = PAGE_SIZE;
     await reload();
-    ctx.toast(`入库完成：新增 ${summary.added} · 合并 ${summary.merged} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`);
+    await applyPendingBackup();
+    ctx.toast(`入库完成：新增 ${summary.added} · 合并 ${summary.merged}${summary.migrated ? ` · 转引用 ${summary.migrated}` : ''} · 重复 ${summary.duplicate} · 失败 ${summary.failed}`);
     renderImportPreview();
   }
 
@@ -1513,11 +1757,11 @@ export function createShelf(ctx) {
     const d = new Date(t);
     return `上次备份 ${d.getMonth() + 1}月${d.getDate()}日 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   };
-  function exportBackup() {
+  async function exportBackup() {
     const data = {};
     for (const b of books) data[b.id] = meBookData(b.id);
     const backup = {
-      app: 'jingpai-reader', kind: 'backup', version: 1,
+      app: 'jingpai-reader', kind: 'backup', version: 2,
       exportedAt: new Date().toISOString(), appVersion: ctx.appVersion || '',
       profile: profileOf(), settings: { ...ctx.settings },
       local: { words: lsJson('jingpaiWords', []), booklists: lsJson('jingpaiBooklists', []),
@@ -1526,13 +1770,49 @@ export function createShelf(ctx) {
         return { ...rest, files: filesOf(b.id).map(({ nativePath, ...f }) => f) }; }),
       data,
     };
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' }));
+    const text = JSON.stringify(backup, null, 2);
     const d = new Date();
-    a.download = `jingpai-backup-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.json`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    const name = `jingpai-backup-${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}.json`;
+    // App 内走系统保存对话框选位置（WebView a.download 不落地）；网页版走下载
+    const native = await nativeSaveTextFile(name, text);
+    if (native) {
+      if (!native.saved) return false; // 用户取消，不记上次备份时间
+    } else {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      a.download = name;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    }
     localStorage.setItem('jingpaiLastBackupAt', String(Date.now()));
+    return true;
+  }
+  // 备份里没对上的书先存 pending，用户之后导入书文件夹时自动按
+  // 指纹/文件名+大小/书名作者对上，恢复进度书签（换机流程）。
+  async function applyPendingBackup() {
+    let pending = [];
+    try { pending = JSON.parse(localStorage.getItem('jingpaiPendingBackup') || '[]'); } catch {}
+    if (!pending.length) return 0;
+    let applied = 0;
+    const rest = [];
+    for (const entry of pending) {
+      const bb = entry.book;
+      const match = books.find(b => b.id === bb.id)
+        || books.find(b => normKey(b.title, b.author) === normKey(bb.title, bb.author))
+        || books.find(b => filesOf(b.id).some(f => (bb.files || []).some(bf =>
+          (bf.fingerprint && f.fingerprint === bf.fingerprint)
+          || (bf.name === f.name && bf.size === f.size))));
+      if (!match) { rest.push(entry); continue; }
+      for (const f of ['progress', 'firstReadAt', 'lastReadAt', 'tags', 'top', 'sub', 'description'])
+        if (bb[f] !== undefined) match[f] = bb[f];
+      await saveBook(match);
+      if (entry.data) lsSet(`jingpaiData:${match.id}`, entry.data);
+      applied++;
+    }
+    if (rest.length) localStorage.setItem('jingpaiPendingBackup', JSON.stringify(rest));
+    else localStorage.removeItem('jingpaiPendingBackup');
+    if (applied) await reload();
+    return applied;
   }
   async function importBackup(file) {
     const backup = JSON.parse(await file.text());
@@ -1547,22 +1827,51 @@ export function createShelf(ctx) {
       customCats: 'jingpaiCustomCats', pendingTags: 'jingpaiPendingTags' };
     for (const [k, key] of Object.entries(localMap))
       if (backup.local?.[k] !== undefined) lsSet(key, backup.local[k]);
-    let restored = 0, skipped = 0;
+    let restored = 0, skipped = 0, recreated = 0;
+    const pending = [];
     for (const bb of backup.books || []) {
-      const match = books.find(b => b.id === bb.id)
-        || books.find(b => normKey(b.title, b.author) === normKey(bb.title, bb.author));
-      if (!match) { skipped++; continue; } // 书文件不在备份里，没导入的书先跳过
+      let match = books.find(b => b.id === bb.id)
+        || books.find(b => normKey(b.title, b.author) === normKey(bb.title, bb.author))
+        || books.find(b => filesOf(b.id).some(f => (bb.files || []).some(bf =>
+          (bf.fingerprint && f.fingerprint === bf.fingerprint)
+          || (bf.name === f.name && bf.size === f.size))));
+      if (!match && (bb.files || []).some(f => f.refUri)) {
+        // 备份带引用信息：同机直接重建书记录可用；换机 Uri 失效会标丢失，
+        // 重新选择文件夹按文件名+大小关联即可，进度都在。
+        const { files: bfiles, ...bookRest } = bb;
+        match = { ...bookRest };
+        await saveBook(match);
+        books.push(match);
+        for (const bf of bfiles) {
+          const meta = { ...bf, bookId: match.id, source: 'ref', missing: false };
+          await idbPut('fileMeta', meta);
+          fileMetas.push(meta);
+        }
+        recreated++;
+      }
+      if (!match) {
+        skipped++;
+        pending.push({ book: bb, data: backup.data?.[bb.id] || null });
+        continue;
+      }
       for (const f of ['progress', 'firstReadAt', 'lastReadAt', 'tags', 'top', 'sub', 'description'])
         if (bb[f] !== undefined) match[f] = bb[f];
       await saveBook(match);
       if (backup.data?.[bb.id]) lsSet(`jingpaiData:${match.id}`, backup.data[bb.id]);
       restored++;
     }
+    if (pending.length) {
+      let old = [];
+      try { old = JSON.parse(localStorage.getItem('jingpaiPendingBackup') || '[]'); } catch {}
+      localStorage.setItem('jingpaiPendingBackup', JSON.stringify([...old, ...pending]));
+    }
     await reload();
-    return { restored, skipped };
+    if (isNative()) checkMissingRefs();
+    return { restored, skipped, recreated };
   }
   async function viewMe() {
-    const totalBytes = fileMetas.reduce((s, f) => s + (f.size || 0), 0);
+    const totalBytes = fileMetas.filter(f => sourceOf(f) !== 'ref')
+      .reduce((s, f) => s + (f.size || 0), 0);
     const notes = allNotes().length;
     const words = lsJson('jingpaiWords', []).length;
     const lists = lsJson('jingpaiBooklists', []).length;
@@ -1829,13 +2138,14 @@ export function createShelf(ctx) {
           <span>选之前导出的备份文件恢复</span></span><span class="me-chev">›</span></button>
         </section>
         <div class="drawer-empty" style="padding:16px 18px;line-height:1.7">
-          备份不含书籍文件本体。换手机时先把书导入新手机，再导入备份，
+          备份不含书籍文件本体，带引用位置信息。同机恢复直接可用；换手机先导入备份，再选书文件夹重新关联，
           进度和笔记会按书名对上恢复。</div>
         <input type="file" id="backupFile" accept=".json,application/json" hidden>`);
-      root.querySelector('#backupExport').onclick = () => {
-        exportBackup();
-        ctx.toast('备份文件已导出，存好它');
-        viewMeSub('sync');
+      root.querySelector('#backupExport').onclick = async () => {
+        try {
+          const done = await exportBackup();
+          if (done) { ctx.toast('备份文件已导出，存好它'); viewMeSub('sync'); }
+        } catch (e) { ctx.toast('导出失败：' + (e.message || e)); }
       };
       const fileInput = root.querySelector('#backupFile');
       root.querySelector('#backupImport').onclick = () => fileInput.click();
@@ -1843,7 +2153,7 @@ export function createShelf(ctx) {
         const f = fileInput.files[0]; if (!f) return;
         try {
           const r = await importBackup(f);
-          ctx.toast(`恢复完成：${r.restored} 本对上${r.skipped ? `，${r.skipped} 本还没导入先跳过` : ''}`);
+          ctx.toast(`恢复完成：${r.restored} 本对上${r.skipped ? `，${r.skipped} 本等导入书文件夹后自动对上` : ''}`);
           viewMeSub('sync');
         } catch (e) { ctx.toast('导入失败：' + e.message); }
       };
@@ -2123,7 +2433,11 @@ export function createShelf(ctx) {
         viewMeSub('font');
       });
     } else if (kind === 'storage') {
-      const totalBytes = fileMetas.reduce((s, f) => s + (f.size || 0), 0);
+      const refFiles = fileMetas.filter(f => sourceOf(f) === 'ref');
+      const copyFiles = fileMetas.filter(f => sourceOf(f) !== 'ref');
+      const refBytes = refFiles.reduce((s, f) => s + (f.size || 0), 0);
+      const copyBytes = copyFiles.reduce((s, f) => s + (f.size || 0), 0);
+      const missingFiles = refFiles.filter(f => f.missing);
       let estimate = '';
       try {
         const e = await navigator.storage?.estimate?.();
@@ -2131,15 +2445,18 @@ export function createShelf(ctx) {
       } catch {}
       const colorKeys = Object.keys(localStorage).filter(k => k.startsWith('jingpaiCoverColor'));
       meSubShell('存储管理', `<section class="me-group">
-        <div class="me-item static"><span class="me-item-main"><b>书籍文件</b>
-          <span>${books.length} 本 · ${fileMetas.length} 个文件</span></span><b>${fmtSize(totalBytes)}</b></div>
+        <div class="me-item static"><span class="me-item-main"><b>引用原文件</b>
+          <span>${refFiles.length} 个文件 · 不占 App 空间，删原文件就打不开</span></span><b>${fmtSize(refBytes)}</b></div>
+        <div class="me-item static"><span class="me-item-main"><b>App 内文件</b>
+          <span>${copyFiles.length} 个文件${copyFiles.some(f => sourceOf(f) === 'copy') ? ' · 含旧版副本，重新导入原文件夹可转引用回收' : ''}</span></span><b>${fmtSize(copyBytes)}</b></div>
+        ${missingFiles.length ? `<button class="me-item" id="meRelink"><span class="me-item-main"><b>原文件丢失 ${missingFiles.length} 个</b>
+          <span>重新选择文件夹关联回来，进度不丢</span></span><span class="me-chev">›</span></button>` : ''}
         ${estimate ? `<div class="me-item static"><span class="me-item-main"><b>本机存储</b>
           <span>${estimate}</span></span></div>` : ''}
         <button class="me-item" id="meClearCache"><span class="me-item-main"><b>清理缓存</b>
           <span>封面取色缓存 ${colorKeys.length} 条，不删书和进度</span></span><span class="me-chev">›</span></button>
-        <button class="me-item" id="meExport"><span class="me-item-main"><b>导出书库元数据</b>
-          <span>JSON 备份书目信息</span></span><span class="me-chev">›</span></button>
         </section>`);
+      root.querySelector('#meRelink')?.addEventListener('click', () => relinkMissing(null, null, true));
       root.querySelector('#meClearCache').onclick = () => {
         for (const k of Object.keys(localStorage)) {
           if (k.startsWith('jingpaiCoverColor')) localStorage.removeItem(k);
@@ -2147,16 +2464,6 @@ export function createShelf(ctx) {
         colorCache.clear();
         ctx.toast('缓存已清理');
         viewMeSub('storage');
-      };
-      root.querySelector('#meExport').onclick = () => {
-        const data = { exportedAt: new Date().toISOString(),
-          books: books.map(b => { const { _coverUrl, _fileSize, ...rest } = b;
-            return { ...rest, files: filesOf(b.id) }; }) };
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-        a.download = 'jingpai-library.json';
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 4000);
       };
     } else if (kind === 'about') {
       meSubShell('关于', `<section class="me-group">
@@ -2241,11 +2548,17 @@ export function createShelf(ctx) {
         return;
       }
       // 清掉上次导入没入库就退出的原生暂存文件（只在书库读成功后，keep 列表可信）
-      if (isNative()) cleanupOrphans(fileMetas.map(f => f.nativePath).filter(Boolean));
+      if (isNative()) {
+        cleanupOrphans(fileMetas.filter(f => sourceOf(f) === 'copy')
+          .map(f => f.nativePath).filter(Boolean));
+      }
       show({ name: 'home' }, { replace: true });
+      checkMissingRefs(); // 后台查原文件还在不在，丢失只标徽标不删书
     },
     show,
     goBack,
+    checkMissingRefs,
+    relinkMissing,
     async refresh() { await reload(); show(view, { replace: true }); },
     // 阅读返回：回进来处（首页/书架/详情），数据刷新后重渲染
     async returnFromReader() {

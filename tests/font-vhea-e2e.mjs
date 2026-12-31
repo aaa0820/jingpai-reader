@@ -53,6 +53,8 @@ await page.waitForFunction(() => window.__jingpai?.shelf && document.querySelect
 
 // 真实导入路径：我的页 -> 上传自备字体 -> 选原文件
 await page.click('[data-nav="me"]');
+await page.waitForSelector('[data-me="font"]', { timeout: 10000 });
+await page.click('[data-me="font"]');
 await page.waitForSelector('#meFontFile', { timeout: 10000 });
 await (await page.$('#meFontFile')).uploadFile(FONT);
 await page.waitForFunction(async () => !!(await window.__jingpai.shelf.loadFont()), { timeout: 30000 });
