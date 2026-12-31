@@ -217,12 +217,21 @@ public class JingpaiNativePlugin extends Plugin {
     }
 
     /* ---------- 按引用读原文件：区间读（解析元数据/抽样指纹）+ 整本流式（阅读） ---------- */
+    // JS 数字经桥接 JSON 到原生：<2^31 解析成 Integer、≥2^31 成 Long、小数成 Double。
+    // Capacitor PluginCall.getLong 只认 Long、其余回落默认值——v1.0.17 真机
+    // offset 恒为 0，区间读全读文件头，EPUB 尾部中央目录找不到、全报解析失败。
+    // 数值参数一律按 Number 读，Integer/Long/Double 都接。
+    static long numberArg(PluginCall call, String name, long def) {
+        Object v = call.getData() == null ? null : call.getData().opt(name);
+        return v instanceof Number ? ((Number) v).longValue() : def;
+    }
+
     @PluginMethod
     public void readRange(PluginCall call) {
         String uriStr = call.getString("uri", "");
-        long offset = call.getLong("offset", 0L);
-        int length = call.getInt("length", 0);
-        if (length <= 0 || length > 4 * 1024 * 1024) {
+        long offset = numberArg(call, "offset", 0L);
+        int length = (int) numberArg(call, "length", 0L);
+        if (offset < 0 || length <= 0 || length > 4 * 1024 * 1024) {
             call.reject("读取长度不合法", "BAD_RANGE");
             return;
         }
@@ -233,7 +242,20 @@ public class JingpaiNativePlugin extends Plugin {
                 byte[] buf = new byte[length];
                 int got = 0;
                 try (FileInputStream in = new FileInputStream(pfd.getFileDescriptor())) {
-                    in.getChannel().position(offset);
+                    try {
+                        in.getChannel().position(offset);
+                    } catch (Exception seekFailed) {
+                        // 个别 SAF 提供方给的是不可定位的 fd：退回从头 skip 到偏移
+                        long left = offset;
+                        while (left > 0) {
+                            long skipped = in.skip(left);
+                            if (skipped <= 0) {
+                                if (in.read() < 0) break;
+                                skipped = 1;
+                            }
+                            left -= skipped;
+                        }
+                    }
                     while (got < length) {
                         int n = in.read(buf, got, length - got);
                         if (n < 0) break;

@@ -134,7 +134,7 @@ function toast(msg) {
   setTimeout(() => el.remove(), 2200);
 }
 function persistSettings() { localStorage.setItem('jingpaiSettings', JSON.stringify(settings)); }
-const APP_VERSION = '1.0.17';
+const APP_VERSION = '1.0.18';
 function applyAppearance() {
   const dark = settings.appearance === 'dark' ||
     (settings.appearance === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
